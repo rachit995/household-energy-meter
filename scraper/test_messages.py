@@ -93,7 +93,8 @@ def main():
     prev_stats = compute_weekly_stats(daily_readings, prev_monday, prev_sunday)
     if stats:
         send("Weekly Report", build_weekly_message(
-            stats, prev_stats, balance, duration, last_sync, daily_readings=daily_readings
+            stats, prev_stats, balance, duration, last_sync, daily_readings=daily_readings,
+            rate_card=rate_card
         ))
         two_weeks_ago = today_date - timedelta(days=14)
         _, consumption_days = _build_daily_spends(daily_readings, two_weeks_ago, today_date)

@@ -80,8 +80,10 @@ def save_daily(daily_readings):
                 cur.execute(
                     """
                     INSERT INTO daily_readings
-                        (date, eb_reading, eb_consume, dg_reading, dg_consume, balance, updated_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, now())
+                        (date, eb_reading, eb_consume, dg_reading, dg_consume, balance,
+                         eb_active_reading, eb_active_consume,
+                         dg_active_reading, dg_active_consume, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, now())
                     ON CONFLICT (date) DO UPDATE SET
                         eb_reading = CASE
                             WHEN daily_readings.eb_reading IS NULL THEN EXCLUDED.eb_reading
@@ -116,6 +118,29 @@ def save_daily(daily_readings):
                                 THEN daily_readings.balance
                             ELSE EXCLUDED.balance
                         END,
+                        -- Active-energy series: same max-preserve rule as the
+                        -- apparent columns above, for the same reason (the
+                        -- portal zeroes cumulative reads at midnight).
+                        eb_active_reading = CASE
+                            WHEN daily_readings.eb_active_reading IS NULL THEN EXCLUDED.eb_active_reading
+                            WHEN EXCLUDED.eb_active_reading IS NULL THEN daily_readings.eb_active_reading
+                            ELSE GREATEST(daily_readings.eb_active_reading, EXCLUDED.eb_active_reading)
+                        END,
+                        eb_active_consume = CASE
+                            WHEN daily_readings.eb_active_consume IS NULL THEN EXCLUDED.eb_active_consume
+                            WHEN EXCLUDED.eb_active_consume IS NULL THEN daily_readings.eb_active_consume
+                            ELSE GREATEST(daily_readings.eb_active_consume, EXCLUDED.eb_active_consume)
+                        END,
+                        dg_active_reading = CASE
+                            WHEN daily_readings.dg_active_reading IS NULL THEN EXCLUDED.dg_active_reading
+                            WHEN EXCLUDED.dg_active_reading IS NULL THEN daily_readings.dg_active_reading
+                            ELSE GREATEST(daily_readings.dg_active_reading, EXCLUDED.dg_active_reading)
+                        END,
+                        dg_active_consume = CASE
+                            WHEN daily_readings.dg_active_consume IS NULL THEN EXCLUDED.dg_active_consume
+                            WHEN EXCLUDED.dg_active_consume IS NULL THEN daily_readings.dg_active_consume
+                            ELSE GREATEST(daily_readings.dg_active_consume, EXCLUDED.dg_active_consume)
+                        END,
                         updated_at = now()
                     """,
                     (
@@ -125,6 +150,10 @@ def save_daily(daily_readings):
                         r.get("dg_reading"),
                         r.get("dg_consume"),
                         r.get("balance"),
+                        r.get("eb_active_reading"),
+                        r.get("eb_active_consume"),
+                        r.get("dg_active_reading"),
+                        r.get("dg_active_consume"),
                     ),
                 )
     logger.info(f"Saved {len(daily_readings)} daily readings")
@@ -233,10 +262,42 @@ def load_daily_readings(year_month):
 # Monthly summaries
 # -----------------------------------------------------------------------------
 
+# A month's API-reported total must land within this percentage of the total
+# we computed locally from daily_readings, or we refuse to persist it.
+MONTHLY_TOTAL_DRIFT_PCT = 20
+
+
 def save_monthly(stats, prev_month_deductions):
-    """Save monthly summary. Write-once per month."""
+    """Save monthly summary. Write-once per month.
+
+    Guards against a vendor rollover lag. ``prev_month_deductions`` comes from
+    the API's "previous month" block, but the vendor does not always roll that
+    block over on the 1st. A month-start run can therefore receive the previous
+    month's figures and persist them under the wrong month — permanently, since
+    this table is write-once. This has happened in production.
+
+    ``stats["total"]`` is computed independently from local ``daily_readings``,
+    so it is a usable sanity check. If the two disagree by more than
+    MONTHLY_TOTAL_DRIFT_PCT the API block is presumed to describe a different
+    month and we refuse to write. A missing row is recoverable later
+    (``scripts/repair_monthly.py``); a wrong row in a write-once table is not.
+    """
     month_key = f"{stats['year']}-{stats['month']:02d}"
     pm = prev_month_deductions or {}
+
+    api_total = pm.get("total")
+    local_total = stats.get("total")
+    if api_total and local_total and float(local_total) > 0:
+        drift = abs(float(api_total) - float(local_total)) / float(local_total) * 100
+        if drift > MONTHLY_TOTAL_DRIFT_PCT:
+            logger.error(
+                "REFUSING to save monthly summary for %s: API total %.2f differs from "
+                "locally computed %.2f by %.1f%% (limit %d%%). The vendor's previous-month "
+                "block likely has not rolled over yet. Re-run scripts/repair_monthly.py "
+                "once it does.",
+                month_key, float(api_total), float(local_total), drift, MONTHLY_TOTAL_DRIFT_PCT,
+            )
+            return
 
     conn = _get_conn()
     with conn:

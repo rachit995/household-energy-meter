@@ -390,7 +390,9 @@ def render_grouped_bars(title, subtitle, labels, group1_vals, group2_vals,
 
 
 def render_time_profile_chart(title, subtitle, timestamps, values,
-                              peak_ts=None, low_ts=None):
+                              peak_ts=None, low_ts=None,
+                              window_start=None, window_end=None,
+                              dg_spans=None, gap_minutes=45):
     """Render a power-vs-time-of-day line chart for the evening report.
 
     Unlike `render_line_chart` (which is hardcoded for rupee-denominated
@@ -409,6 +411,18 @@ def render_time_profile_chart(title, subtitle, timestamps, values,
                  as a red up-triangle marker with a "Peak" label.
         low_ts: optional datetime — rendered as a green down-triangle with
                 a "Low" label.
+        window_start / window_end: optional datetimes pinning the X-axis. Without
+                these matplotlib autoscales to the first and last SAMPLE, so a
+                day whose readings start at 06:00 renders as an 06:00-22:00
+                chart that silently looks like a full day. Pass the intended
+                window and missing coverage shows up as empty space, which is
+                the honest rendering.
+        dg_spans: optional list of (start, end) datetimes to shade as running on
+                diesel generator. Contiguous runs should be merged by the caller.
+        gap_minutes: break the line when consecutive samples are further apart
+                than this. Snapshots land every 20 min, so a longer gap means
+                missing data — drawing straight through it would invent a load
+                curve that was never measured.
 
     Returns:
         BytesIO PNG buffer, ready for send_telegram_photo().
@@ -434,10 +448,28 @@ def render_time_profile_chart(title, subtitle, timestamps, values,
     fig.set_facecolor(BG_COLOR)
     ax.set_facecolor(BG_COLOR)
 
-    # Plot the power curve. matplotlib handles datetime X coords natively.
-    ax.plot(timestamps, float_vals, color=GREEN_COLOR, linewidth=2, marker="o",
+    # Shade diesel-generator periods first so the curve draws on top of them.
+    if dg_spans:
+        for i, (span_start, span_end) in enumerate(dg_spans):
+            ax.axvspan(span_start, span_end, color=ACCENT_COLOR, alpha=0.13,
+                       zorder=1, label="DG running" if i == 0 else None)
+
+    # Break the line across gaps rather than interpolating through them. NaN
+    # values create a discontinuity in matplotlib, so a missing hour reads as
+    # missing instead of as a straight-line load that was never recorded.
+    plot_ts, plot_vals = [timestamps[0]], [float_vals[0]]
+    gap = timedelta(minutes=gap_minutes)
+    for i in range(1, len(timestamps)):
+        if timestamps[i] - timestamps[i - 1] > gap:
+            # Midpoint NaN splits the segment without shifting either end.
+            plot_ts.append(timestamps[i - 1] + (timestamps[i] - timestamps[i - 1]) / 2)
+            plot_vals.append(float("nan"))
+        plot_ts.append(timestamps[i])
+        plot_vals.append(float_vals[i])
+
+    ax.plot(plot_ts, plot_vals, color=GREEN_COLOR, linewidth=2, marker="o",
             markersize=3, solid_capstyle="round", zorder=3)
-    ax.fill_between(timestamps, float_vals, alpha=0.1, color=GREEN_COLOR)
+    ax.fill_between(plot_ts, plot_vals, alpha=0.1, color=GREEN_COLOR)
 
     # Peak marker — red up-triangle, annotated above the point.
     if peak_ts is not None:
@@ -471,6 +503,19 @@ def render_time_profile_chart(title, subtitle, timestamps, values,
     # DateFormatter produces "HH:MM" labels.
     ax.xaxis.set_major_locator(mdates.AutoDateLocator(minticks=5, maxticks=12, tz=IST))
     ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M", tz=IST))
+
+    # Pin the axis to the requested window so partial coverage is visible as
+    # empty space instead of being autoscaled away into a full-looking chart.
+    if window_start is not None and window_end is not None:
+        ax.set_xlim(window_start, window_end)
+
+    if dg_spans:
+        # "best" rather than a fixed corner: the DG band's position varies, and
+        # a pinned legend lands on top of it as often as not.
+        legend = ax.legend(loc="best", fontsize=7, framealpha=0.0)
+        for text in legend.get_texts():
+            text.set_color(TEXT_COLOR)
+            text.set_fontfamily("monospace")
 
     # Y-axis: kW formatting with one decimal place.
     ax.yaxis.set_major_formatter(mticker.FuncFormatter(lambda y, _: f"{y:.1f} kW"))

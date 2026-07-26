@@ -3,7 +3,7 @@
 ## Project Overview
 
 This is an energy meter monitoring system that:
-1. **Fetches** data from the SmartGridSoft prepaid-meter vendor's undocumented JSON API (reverse-engineered from their Android app; no auth required once three meter IDs are bootstrapped)
+1. **Fetches** data from the SmartGridSoft prepaid-meter vendor's undocumented JSON API (reverse-engineered from their Android app; **v2 API requires a username/password login** — see "SmartGridSoft API" below)
 2. **Snapshots** instantaneous power draw every 20 minutes (Phase 2)
 3. **Notifies** via Telegram bot (morning, afternoon, evening, weekly, monthly reports)
 4. **Alerts** on anomalies — daily (spikes, DG usage, rate changes, low balance) and real-time (heavy draw, sustained load, night anomalies)
@@ -29,13 +29,18 @@ energy-monitor/
 │   ├── 001_initial_schema.sql  # Schema definitions (numbered SQL files)
 │   └── migrate.py              # Runs pending migrations against DATABASE_URL
 ├── scripts/
-│   ├── bootstrap_ids.py        # One-shot: resolve SITE/UNIT/METER IDs from tower+flat
+│   ├── bootstrap_ids.py        # One-shot: society name → v2 SITE_ID (+ optional login)
+│   ├── backfill_v2.py          # Replay the v2 60-day window into Postgres (idempotent)
+│   ├── repair_monthly.py       # Rebuild wrong/missing monthly_summaries rows (backs up first)
 │   └── probe_api.py            # Dump raw API responses to tests/fixtures/
 ├── scraper/
 │   ├── scraper.py              # Main orchestrator + Telegram messages + alerts
-│   ├── api_client.py           # SmartGridSoft JSON API client (13 endpoints)
-│   ├── normalizer.py           # API → 13-tuple adapter; preserves HTML-era contract
+│   ├── api_client_v2.py        # SmartGridSoft v2 API client (JWT auth, 4 endpoints) — ACTIVE
+│   ├── normalizer_v2.py        # v2 API → 13-tuple adapter — ACTIVE
+│   ├── api_client.py           # v1 client (retired host, kept for reference)
+│   ├── normalizer.py           # v1 adapter; still supplies shared helpers to v2
 │   ├── storage.py              # Postgres persistence layer (psycopg2)
+│   ├── power_factor.py         # Reactive-overhead KPI (kVAh billed vs kWh used)
 │   ├── charts.py               # Matplotlib chart/table image generators
 │   └── test_messages.py        # Live-integration harness for all message types
 ├── tests/
@@ -49,6 +54,43 @@ energy-monitor/
 ├── .python-version             # Python version pin (3.11)
 └── .env.example                # Environment template
 ```
+
+## SmartGridSoft API (v2)
+
+Base: `https://sgsapi.krutigroup.in/api/v1` — reverse-engineered from
+`com.SmartGridSoft.app` v1.0.8, a Capacitor/Ionic rewrite. The API surface lives in
+the bundled Angular JS under `assets/public/`, **not** in the dex, so a Java
+decompile finds nothing; grep the JS bundles instead.
+
+**Auth is mandatory** (this is the main break from v1). `POST Auth/CustomerLogin`
+with `{userName, password, site_Id, deviceType:"APP"}` returns `token` +
+`refreshtoken`; requests carry `Authorization: Bearer <token>`. On 401 the client
+refreshes via `Auth/RefreshToken`, then falls back to a full re-login.
+
+Every response uses one envelope: `{status, message, timestamp, generatedId, token,
+refreshtoken, objResponse}`. `status` is 200 Success / 201 Duplicate / 400 Failure /
+401 UnAuthorized / 404 NotFound / 500 Exception — note it is in the **body**, so a
+200 HTTP status does not by itself mean success.
+
+| Endpoint | Params | Rows | Purpose |
+|----------|--------|------|---------|
+| `MeterMaster/Get_tbl_ResponseBreak_By_Meter_Id` | `Meter_Id` | 1 | **192 fields.** Balance, live electrical params, day/month deductions, rate card, 11 months of history |
+| `DataEntry/tbl_ProfileDailyGetBy_Meter_Id` | `Meter_Id` | ~60 | Daily log — midnight opening snapshots |
+| `DataEntry/tbl_RechargeGetBy_Meter_Id` | `Meter_Id` | all | Full recharge history (v1 gave only the last 10) |
+| `DataEntry/tbl_ForcefullDeductionGetBy_Meter_Id` | `Meter_Id` | all | Manual adjustments |
+| `AdminPortal/tbl_SiteDetailsGetAll` | `IsActive` | 21 | Site list — **no auth** (used by the login screen) |
+
+Gotchas that are load-bearing in `normalizer_v2.py`:
+
+- **Billing is on apparent power (kVAh), not active power.** `previousDayDuductionEB / electricityChargesPerUnitS1` reproduces the day-over-day delta of `apprantPowerConsumedEB` to the whole unit. Use the `apprant*` fields as meter readings.
+- **Vendor typos are load-bearing**: `currentDayDeductionFixChrages` and `currentMonthDeductionFixChrages` are misspelled, but `previousDayDeductionFixCharges` is not. ProfileDaily uses `Duduction` and `apprantPowerConsumeDG` (no `d`). `normalizer_v2._pick` tries every spelling.
+- `monthDeductionTotal_3rd` … `_11th` mean "N months back" (verified against `monthly_summaries`).
+- `sourceRunning` widened to `0`=EB, `1`=DG, `2`=Solar, `3`=Wind, and is now an **int** (v1 sent strings).
+- `ProfileDaily` rows are midnight *opening* snapshots, same as v1's `CurrentMonthAllUnitView`: consume during day X is `reading[X+1] - reading[X]`.
+
+⚠️ Some vendor endpoints return far more than the app displays, including fields
+that are clearly not meant to be public. Treat every raw response as sensitive:
+never commit a captured payload, and use only the fields the scraper needs.
 
 ## Reports & Snapshots
 
@@ -72,6 +114,7 @@ energy-monitor/
 | Consumption Spike | Today > 150% of 7-day avg | Evening |
 | DG Usage | DG cost > 0 today | Evening |
 | Rate Change | EB/DG/fix rate changes | Every run |
+| Data Stale | Vendor's newest reported day > 2 days behind today | 12h cooldown |
 | Fix Charge Anomaly | Fix charge > 120% of daily rate | Evening |
 | Recharge Analysis | New recharge detected in portal | Evening |
 | Budget | 50/75/90% of monthly budget | Morning + Evening |
@@ -93,7 +136,7 @@ Data lives in Neon Postgres. 7 tables plus a `schema_migrations` tracker.
 ### Tables
 
 **Phase 1 (daily-level aggregates):**
-- **`daily_readings`** (PK `date`) — meter readings, consumption, balance, cost breakdown per day
+- **`daily_readings`** (PK `date`) — meter readings, consumption, balance, cost breakdown per day. Carries **two energy series**: `eb_reading`/`dg_reading` are *apparent* (kVAh, what the meter bills on) and `eb_active_reading`/`dg_active_reading` are *active* (kWh, what's actually used). The ratio is power factor — see `power_factor.py`. Active columns are NULL for rows predating the v2 cutover.
 - **`monthly_summaries`** (PK `month`) — write-once per completed month
 - **`recharges`** (UNIQUE `(date, amount)`) — unified recharge history (balance-jump + portal-sourced), ±₹1 tolerance dedup
 - **`portal_recharges`** — snapshot of portal's "Last 10 Recharges", full replace each run
@@ -124,15 +167,18 @@ New schema changes go into `migrations/NNN_description.sql`. Run `uv run python 
 All identifying values go in **Secrets** (auto-masked in public action logs) — not Variables, which render as plaintext. This matters because the repo is public. The API itself has no auth; the three IDs below effectively identify a meter publicly on the vendor's server, but as secrets they at least stay out of action logs.
 
 Runtime secrets:
-- `SMARTGRID_SITE_ID` — society identifier from `GetSocietyName`
-- `SMARTGRID_UNIT_ID` — from `GetLogin`
-- `SMARTGRID_METER_ID` — from `GetLogin`
+- `SMARTGRID_USERNAME` / `SMARTGRID_PASSWORD` — mobile-app credentials; the v2 API returns 401 on every data endpoint without them
+- `SMARTGRID_SITE_ID` — site identifier for the login call. **v2 uses its own site numbering**, so a `SITE_ID` carried over from v1 will not authenticate. Re-resolve it with `scripts/bootstrap_ids.py`
 - `TELEGRAM_BOT_TOKEN`
 - `TELEGRAM_CHAT_ID`
 - `DATABASE_URL` — Neon Postgres connection string
 
-Bootstrap-only (local `.env`, not needed in GHA):
-- `SMARTGRID_COMPANY` / `SMARTGRID_TOWER` / `SMARTGRID_FLAT` — used by `scripts/bootstrap_ids.py` to resolve the three runtime IDs above
+Optional (the login response carries both; pin only if one account covers several units):
+- `SMARTGRID_UNIT_ID` / `SMARTGRID_METER_ID`
+
+The society name is **not** an environment variable and is never needed at
+runtime — pass it once as a CLI flag to `scripts/bootstrap_ids.py --society` to
+resolve `SMARTGRID_SITE_ID`, and it plays no further part.
 
 ### Optional (env vars or .env)
 
@@ -148,8 +194,9 @@ Bootstrap-only (local `.env`, not needed in GHA):
 uv sync --extra dev                          # Install runtime + test deps
 cp .env.example .env                         # Configure IDs + DATABASE_URL + Telegram
 
-# First-time only: resolve the three meter IDs from tower + flat.
-uv run python scripts/bootstrap_ids.py --society "Your Society" --tower "A" --flat "101"
+# First-time only: resolve the v2 site_Id from the society name.
+# Add --login to also print unit_Id / meter_Id.
+uv run python scripts/bootstrap_ids.py --society "Your Society"
 
 uv run python migrations/migrate.py          # Create/update tables
 uv run python scraper/scraper.py             # Morning report

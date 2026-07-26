@@ -21,7 +21,7 @@ A self-hosted energy meter monitoring system that reads a prepaid electricity me
 | Snapshot | Every 20 min (`:05,:25,:45`) | Saves instantaneous power + balance to `readings`; runs real-time alerts; no Telegram unless an alert fires |
 | Morning | 6:30 AM IST daily | Balance, yesterday's deductions vs 7d avg & last week, current month, balance runway |
 | Afternoon | 5:30 PM IST daily | Live power draw, DG/EB source, today's spend + projection, budget pace |
-| Evening | 10:00 PM IST daily | Balance, today's deductions, balance runway, 14-day spend trend chart, 24h power profile chart |
+| Evening | 10:00 PM IST daily | Balance, today's deductions, coarse-bucket cost breakdown (baseline / major loads / other), balance runway, 14-day spend trend chart, 24h power profile chart |
 | Weekly | Monday morning | Week total, highest/lowest day, WoW comparison, DG days |
 | Monthly | 1st of month | Full month stats, weekday pattern, recharges, 6-month history |
 
@@ -46,9 +46,11 @@ A self-hosted energy meter monitoring system that reads a prepaid electricity me
 
 | Alert | Trigger | Cooldown |
 |-------|---------|----------|
-| Heavy Power Draw | Power crosses 2.5 kW | 1 hour |
-| Sustained Load | Power ≥ 2.5 kW for 2+ hours | 4 hours |
-| Night Anomaly | Power > 1.0 kW between 00:00–05:00 IST | 2 hours |
+| Heavy Power Draw | Power crosses 3.5 kW | 1 hour |
+| Sustained Load | Power ≥ 3.0 kW for 2+ hours | 4 hours |
+| Night Anomaly | Power > 2.5 kW between 00:00–05:00 IST | 2 hours |
+
+Thresholds are derived from the household's appliance catalog (`scraper/appliances.py`) so each number has a narrative justification (e.g. "two major loads overlapping") rather than a magic constant. Update the catalog when appliances change and thresholds follow.
 
 ## Setup
 
@@ -73,16 +75,19 @@ cp .env.example .env                 # Fill in IDs + DATABASE_URL
 uv run python migrations/migrate.py  # Create tables
 ```
 
-### 4. Bootstrap the Meter IDs
+### 4. Bootstrap the Site ID
 
-The vendor API needs three identifiers on every call: `SMARTGRID_SITE_ID` (society), `SMARTGRID_UNIT_ID`, and `SMARTGRID_METER_ID`. They're static per flat and only need to be resolved once. The bootstrap script derives all three from your society/tower/flat:
+The vendor's v2 API authenticates with your mobile-app username and password plus a `SMARTGRID_SITE_ID`. The site ID is static per society and only needs resolving once:
 
 ```bash
-uv run python scripts/bootstrap_ids.py \
-  --society "<your society>" --tower "<tower>" --flat "<flat>"
+uv run python scripts/bootstrap_ids.py --society "<your society>"
 ```
 
-Copy the three `SMARTGRID_*` lines it prints into `.env` and into the GitHub secrets below.
+Copy the `SMARTGRID_*` lines it prints into `.env` and into the GitHub secrets below, then add your app credentials as `SMARTGRID_USERNAME` and `SMARTGRID_PASSWORD`.
+
+`SMARTGRID_UNIT_ID` and `SMARTGRID_METER_ID` are optional — the login response carries both. Add `--login` to the command above to print them anyway.
+
+> **Upgrading from the v1 API?** The v2 host uses its own site numbering, so your existing `SMARTGRID_SITE_ID` will not authenticate. Re-run the bootstrap script to get the new value.
 
 ### 5. Configure GitHub Repository
 
@@ -92,9 +97,9 @@ Go to **Settings** > **Secrets and variables** > **Actions** and add these under
 
 | Secret | Value |
 |--------|-------|
-| `SMARTGRID_SITE_ID` | Society ID from `bootstrap_ids.py` |
-| `SMARTGRID_UNIT_ID` | Unit ID from `bootstrap_ids.py` |
-| `SMARTGRID_METER_ID` | Meter ID from `bootstrap_ids.py` |
+| `SMARTGRID_USERNAME` | Mobile-app username |
+| `SMARTGRID_PASSWORD` | Mobile-app password |
+| `SMARTGRID_SITE_ID` | Site ID from `bootstrap_ids.py` |
 | `TELEGRAM_BOT_TOKEN` | Telegram bot token |
 | `TELEGRAM_CHAT_ID` | Telegram chat ID |
 | `DATABASE_URL` | Neon Postgres connection string |
@@ -133,16 +138,21 @@ energy-monitor/
 │   └── scraper.yml           # Cron: morning + afternoon + evening + weekly + monthly
 ├── migrations/
 │   ├── 001_initial_schema.sql
+│   ├── 002_readings_and_alert_state.sql
+│   ├── 003_delete_bootstrap_rows.sql
 │   └── migrate.py            # Run pending migrations against DATABASE_URL
 ├── scripts/
-│   ├── bootstrap_ids.py      # One-shot: society/tower/flat → SITE/UNIT/METER IDs
+│   ├── bootstrap_ids.py      # One-shot: society name → v2 SITE_ID (+ optional login)
 │   └── probe_api.py          # Dump raw API responses for fixture capture
 ├── scraper/
 │   ├── scraper.py            # Orchestrator + Telegram messages + alert engine
-│   ├── api_client.py         # Vendor JSON API client (13 endpoints)
-│   ├── normalizer.py         # API → internal contract adapter
+│   ├── api_client_v2.py      # Vendor v2 API client (JWT auth, 4 endpoints)
+│   ├── normalizer_v2.py      # v2 API → internal contract adapter
+│   ├── api_client.py         # v1 client (retired host, kept for reference)
+│   ├── normalizer.py         # v1 adapter; supplies shared helpers to v2
 │   ├── storage.py            # Postgres persistence layer
 │   ├── charts.py             # Matplotlib chart/table image generators
+│   ├── appliances.py         # Appliance catalog + derived alert thresholds
 │   └── test_messages.py      # Live-integration harness for all message types
 ├── pyproject.toml            # Python project config (uv)
 ├── uv.lock

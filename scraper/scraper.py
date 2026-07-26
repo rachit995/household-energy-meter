@@ -27,8 +27,9 @@ from storage import (save_daily, save_daily_costs, save_monthly, save_recharge, 
 from charts import (render_table_image, render_bar_chart, render_spend_chart,
                      render_donut_chart, render_line_chart, render_grouped_bars,
                      render_time_profile_chart)
-from api_client import SmartGridClient
-from normalizer import normalize
+from api_client_v2 import SmartGridClientV2
+from normalizer_v2 import normalize
+from power_factor import compute_pf, format_block, project_annual_saving
 from appliances import (
     HIGH_POWER_KW_THRESHOLD,
     SUSTAINED_LOAD_KW,
@@ -103,7 +104,13 @@ logger = logging.getLogger(__name__)
 
 # Configuration from environment variables
 CONFIG = {
+    # v2 API (app v1.0.8) requires a login. SITE_ID is namespaced differently
+    # from the v1 API — the old value is not valid against sgsapi.krutigroup.in.
+    "USERNAME": os.getenv("SMARTGRID_USERNAME", ""),
+    "PASSWORD": os.getenv("SMARTGRID_PASSWORD", ""),
     "SITE_ID": os.getenv("SMARTGRID_SITE_ID", ""),
+    # Optional: login returns both, but pinning them avoids relying on the
+    # account's default unit if the vendor ever changes that behaviour.
     "UNIT_ID": os.getenv("SMARTGRID_UNIT_ID", ""),
     "METER_ID": os.getenv("SMARTGRID_METER_ID", ""),
     "MONTHLY_BUDGET": Decimal(os.getenv("MONTHLY_BUDGET", "8000")),
@@ -128,11 +135,17 @@ def parse_decimal(value):
 
 
 def create_client():
-    """Build a SmartGridClient from SMARTGRID_SITE_ID / UNIT_ID / METER_ID."""
-    return SmartGridClient(
+    """Build a SmartGridClientV2 from the credentials + site in the env.
+
+    ``meter_id`` / ``unit_id`` are passed through only when set; the v2 login
+    response carries both, so credentials alone are sufficient.
+    """
+    return SmartGridClientV2(
+        username=CONFIG["USERNAME"],
+        password=CONFIG["PASSWORD"],
         site_id=CONFIG["SITE_ID"],
-        unit_id=CONFIG["UNIT_ID"],
-        meter_id=CONFIG["METER_ID"],
+        meter_id=CONFIG["METER_ID"] or None,
+        unit_id=CONFIG["UNIT_ID"] or None,
     )
 
 
@@ -234,7 +247,25 @@ def compute_weekly_stats(daily_readings, week_start, week_end):
     }
 
 
-def build_weekly_message(stats, prev_stats, balance, duration, last_sync=None, daily_readings=None):
+def _build_power_factor_block(daily_readings, rate_card, start=None, end=None):
+    """Reactive-overhead block, or "" when the window lacks usable data.
+
+    Returns "" rather than a placeholder so reports predating the v2 cutover
+    (no active-energy series) simply omit the section.
+    """
+    eb_rate = (rate_card or {}).get("eb_rate")
+    window = compute_pf(daily_readings or [], start=start, end=end, eb_rate=eb_rate)
+    # PF and rupee overhead are reported for the window being covered, but the
+    # annual projection is sourced from ALL history — annualising a 7-day
+    # summer window would treble the figure a 30-day window gives at the same
+    # power factor. See project_annual_saving.
+    overall = compute_pf(daily_readings or [], eb_rate=eb_rate)
+    block = format_block(window, project_annual_saving(overall))
+    return f"\n{block}\n" if block else ""
+
+
+def build_weekly_message(stats, prev_stats, balance, duration, last_sync=None, daily_readings=None,
+                         rate_card=None):
     """Build the weekly Telegram message"""
     ws = stats["week_start"].strftime("%d %b")
     we = stats["week_end"].strftime("%d %b %Y")
@@ -266,6 +297,11 @@ def build_weekly_message(stats, prev_stats, balance, duration, last_sync=None, d
     # Balance forecast (Feature 8)
     if daily_readings and balance:
         msg += _build_balance_forecast(balance, daily_readings)
+
+    # Reactive overhead across the reported week.
+    msg += _build_power_factor_block(
+        daily_readings, rate_card, stats.get("week_start"), stats.get("week_end")
+    )
 
     msg += f"\nDuration: {duration:.1f}s"
     return msg
@@ -434,6 +470,15 @@ def build_monthly_message(stats, prev_month, prev_prev_month, monthly_consumptio
     # Balance forecast (Feature 8)
     if daily_readings and balance:
         msg += _build_balance_forecast(balance, daily_readings)
+
+    # Reactive overhead for the reported month. The monthly view is the one
+    # worth acting on — a month of billed kVAh is enough to size the
+    # correction against, where a single week is still fairly noisy.
+    import calendar as _calendar
+    _month_start = date(stats["year"], stats["month"], 1)
+    _month_end = date(stats["year"], stats["month"],
+                      _calendar.monthrange(stats["year"], stats["month"])[1])
+    msg += _build_power_factor_block(daily_readings, rate_card, _month_start, _month_end)
 
     # Appliance guide and charts sent as images separately
 
@@ -1981,6 +2026,16 @@ RECHARGE_JUMP_THRESHOLD = 500         # Balance jump in a single 20-min window �
 SYNC_STALL_ALERT_MINUTES = 60
 SYNC_STALL_BACKOFF_HOURS = [2, 4, 8, 16, 32]  # minimum gap since last fire; last value repeats on saturation
 
+# Daily-feed staleness alert. Distinct from the sync-stall alert above, which
+# watches whether the meter's `last_sync` timestamp advances. Those are not the
+# same failure: when the v1 API was retired on 2026-06-30 it kept serving a
+# *current* timestamp alongside *frozen June aggregates*, so `last_sync` looked
+# healthy while `daily_readings` silently stopped advancing for 26 days. This
+# guard watches the newest day the vendor actually reports, which is the signal
+# that would have caught it on day two.
+DATA_STALE_MAX_LAG_DAYS = 2           # newest reported day may lag today by at most this
+DATA_STALE_COOLDOWN_HOURS = 12
+
 # Smart Recharge Advisor: skip the advisory message if the user topped up
 # within this many days (queried from the `recharges` table). Covers the
 # "just recharged, don't nag" case without depending on in-memory state.
@@ -2181,6 +2236,48 @@ def _run_alert_engine(current_reading, now):
     check_high_power_alert(current_reading, now)
     check_sustained_load_alert(current_reading, now)
     check_night_anomaly_alert(current_reading, now)
+
+
+def check_data_staleness_alert(daily_readings, now):
+    """Fire when the vendor's newest reported day falls too far behind today.
+
+    This is the guard that was missing when the v1 API was retired: it kept
+    returning HTTP 200 with a fresh `last_sync` while its daily aggregates sat
+    frozen at 2026-06-30, so every existing check passed and `daily_readings`
+    quietly stopped advancing for 26 days. Comparing the newest *reported day*
+    to today catches that on the second day.
+
+    Lag is measured in whole days against IST, since the vendor rolls the daily
+    row over just after local midnight. A one-day lag is normal (today's row
+    doesn't exist until tomorrow), hence DATA_STALE_MAX_LAG_DAYS = 2.
+    """
+    if not daily_readings:
+        return
+    dates = [r["date"] for r in daily_readings if r.get("date")]
+    if not dates:
+        return
+
+    newest = max(dates)
+    lag_days = (now.date() - newest).days
+    if lag_days <= DATA_STALE_MAX_LAG_DAYS:
+        # Feed is healthy — drop any stale state so the next outage fires fresh.
+        if get_alert_state("data_stale"):
+            clear_alert_state("data_stale")
+            logger.info("data_stale cleared — vendor feed advancing again (newest %s)", newest)
+        return
+
+    state = get_alert_state("data_stale")
+    if state and (now - state["last_fired_at"]) < timedelta(hours=DATA_STALE_COOLDOWN_HOURS):
+        return
+
+    msg = (
+        f"⚠️ <b>Vendor data feed is stale</b>\n\n"
+        f"Newest day reported: <b>{newest}</b> ({lag_days} days behind)\n"
+        f"Daily readings, costs and reports are frozen until this resolves."
+    )
+    send_telegram_message(msg)
+    set_alert_state("data_stale", now, {"newest_date": newest.isoformat(), "lag_days": lag_days})
+    logger.warning("data_stale alert fired — newest reported day %s is %d days old", newest, lag_days)
 
 
 def check_high_power_alert(current, now):
@@ -2407,17 +2504,48 @@ def _process_portal_recharges(portal_recharges, balance, daily_readings, now=Non
     save_portal_recharges(portal_recharges)
 
 
-def _build_load_profile_image(today_readings_ist):
-    """Build the 24h power profile chart for the evening report.
+def _build_dg_spans(readings, sample_minutes=20):
+    """Merge consecutive DG-sourced readings into (start, end) shading spans.
 
-    Filters out rows with NULL active_power_kw (gaps, not zeros) and
-    returns None if there aren't enough valid samples to draw a
-    meaningful chart.
+    Each reading is a 20-minute sample, so a run is extended to the end of its
+    final sample rather than stopping at its timestamp — otherwise a single
+    isolated DG reading would render as a zero-width span and vanish.
+
+    Rows with no source are skipped, not treated as EB: during a sync stall the
+    source is NULL, and painting that as grid power would understate DG usage.
+    """
+    spans = []
+    run_start = run_end = None
+    for r in readings:
+        _, is_dg = _source_display(r.get("source"))
+        if is_dg:
+            ts = r["recorded_at"]
+            if run_start is None:
+                run_start = ts
+            run_end = ts + timedelta(minutes=sample_minutes)
+        elif run_start is not None:
+            spans.append((run_start, run_end))
+            run_start = run_end = None
+    if run_start is not None:
+        spans.append((run_start, run_end))
+    return spans
+
+
+def _build_load_profile_image(readings_ist, window_start=None, window_end=None):
+    """Build the rolling 24h power profile chart for the evening report.
+
+    Filters out rows with NULL active_power_kw (gaps, not zeros) and returns
+    None if there aren't enough valid samples to draw a meaningful chart.
+
+    The window is passed through to pin the X-axis. Without it matplotlib
+    autoscales to the first and last sample, so a day with readings only from
+    06:00 renders as a full-width chart of a partial day — coverage gaps become
+    invisible instead of obvious.
     """
     MIN_SAMPLES_FOR_CHART = 6  # ~1 hour of 20-min data; arbitrary but avoids empty charts
 
     pts = [(r["recorded_at"], float(r["active_power_kw"]))
-           for r in today_readings_ist
+           for r in readings_ist
            if r.get("active_power_kw") is not None]
 
     if len(pts) < MIN_SAMPLES_FOR_CHART:
@@ -2433,14 +2561,29 @@ def _build_load_profile_image(today_readings_ist):
     low_kw = values[low_idx]
     avg_kw = sum(values) / len(values)
 
+    dg_spans = _build_dg_spans(readings_ist)
+
     subtitle = f"Peak {peak_kw:.1f} kW · Low {low_kw:.1f} kW · Avg {avg_kw:.1f} kW"
+    if dg_spans:
+        dg_hours = sum((e - s).total_seconds() for s, e in dg_spans) / 3600
+        subtitle += f" · DG {dg_hours:.1f}h"
+    # Coverage is worth stating plainly: a chart drawn from 40% of the window
+    # should say so rather than let the reader assume a full day.
+    if window_start and window_end:
+        expected = (window_end - window_start).total_seconds() / 60 / 20
+        if expected > 0 and len(pts) < expected * 0.9:
+            subtitle += f" · {len(pts)}/{int(expected)} samples"
+
     return render_time_profile_chart(
-        title="Today's Power Profile",
+        title="Power Profile — Last 24h",
         subtitle=subtitle,
         timestamps=timestamps,
         values=values,
         peak_ts=timestamps[peak_idx],
         low_ts=timestamps[low_idx],
+        window_start=window_start,
+        window_end=window_end,
+        dg_spans=dg_spans,
     )
 
 
@@ -2476,10 +2619,12 @@ def main():
     logger.info(f"Starting Energy Meter Scraper ({mode} mode)")
     logger.info("=" * 60)
 
-    if not (CONFIG["SITE_ID"] and CONFIG["UNIT_ID"] and CONFIG["METER_ID"]):
+    if not (CONFIG["USERNAME"] and CONFIG["PASSWORD"] and CONFIG["SITE_ID"]):
         logger.error(
-            "SMARTGRID_SITE_ID, SMARTGRID_UNIT_ID, and SMARTGRID_METER_ID must be set. "
-            "Run scripts/bootstrap_ids.py once to resolve them from tower/flat."
+            "SMARTGRID_USERNAME, SMARTGRID_PASSWORD, and SMARTGRID_SITE_ID must be set. "
+            "Run scripts/bootstrap_ids.py to resolve SITE_ID from the society name — "
+            "note the v2 API uses its own site numbering, so a SITE_ID from the old "
+            "API will not authenticate."
         )
         sys.exit(1)
 
@@ -2538,6 +2683,11 @@ def main():
 
         # Stall alert (exponential backoff) + resume notification.
         _check_sync_stall_alerts(last_sync_dt, now_ist, prev_reading, balance)
+
+        # Daily-feed staleness. Deliberately placed before the snapshot
+        # short-circuit so it runs on every mode — a frozen vendor feed must
+        # surface from the 20-min cron, not only from the daily reports.
+        check_data_staleness_alert(daily_readings, now_ist)
 
         # Staleness log — debug breadcrumb for the shorter 20-min window.
         # Real alerting with cooldown/backoff lives in _check_sync_stall_alerts.
@@ -2619,9 +2769,18 @@ def main():
         # BEFORE build_evening_message is called. Same list is reused for
         # the 24-hour load-profile chart below — no double-query.
         today_readings = None
+        profile_readings = None
+        profile_start = profile_end = None
         if mode == "evening":
             today_start_ist = now_ist.replace(hour=0, minute=0, second=0, microsecond=0)
             today_readings = load_readings(today_start_ist, now_ist + timedelta(seconds=1))
+            # The load-profile chart wants a rolling 24h (so the whole night is
+            # in frame), but cost attribution must stay calendar-"today" or the
+            # rupee split stops matching the day it claims to describe. Two
+            # windows, therefore two queries.
+            profile_start = now_ist - timedelta(hours=24)
+            profile_end = now_ist
+            profile_readings = load_readings(profile_start, profile_end + timedelta(seconds=1))
 
         if mode == "evening":
             msg = build_evening_message(balance, current_month, today, duration, last_sync, daily_readings=daily_readings, rate_card=rate_card, readings_20min=today_readings)
@@ -2638,11 +2797,11 @@ def main():
             if trend_img:
                 send_telegram_photo(trend_img)
 
-            # Phase 2: 24-hour power profile chart, built from the
+            # Phase 2: rolling 24-hour power profile chart, built from the
             # high-frequency `readings` table populated by snapshot runs.
-            # `today_readings` was loaded above (before build_evening_message)
-            # so the Cost Breakdown block and this chart share one query.
-            profile_img = _build_load_profile_image(today_readings)
+            profile_img = _build_load_profile_image(
+                profile_readings, profile_start, profile_end
+            )
             if profile_img:
                 send_telegram_photo(profile_img)
 
@@ -2699,7 +2858,7 @@ def main():
             prev_stats = compute_weekly_stats(daily_readings, prev_monday, prev_sunday)
 
             if stats:
-                weekly_msg = build_weekly_message(stats, prev_stats, balance, duration, last_sync, daily_readings=daily_readings)
+                weekly_msg = build_weekly_message(stats, prev_stats, balance, duration, last_sync, daily_readings=daily_readings, rate_card=rate_card)
                 send_telegram_message(weekly_msg)
                 # Weekly chart images
                 two_weeks_ago = today_date - timedelta(days=14)
