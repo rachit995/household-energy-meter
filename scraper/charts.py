@@ -53,25 +53,29 @@ def render_table_image(title, subtitle, headers, rows, col_alignments=None, high
     aligns = col_alignments or ["left"] * n_cols
     highlights = highlights or {}
 
-    fig_height = 1.2 + 0.35 * n_rows + (0.4 if subtitle else 0)
-    fig, ax = plt.subplots(figsize=(6, max(fig_height, 2.5)))
+    # Lay out in inches from the top down, so the text above the table keeps
+    # its distance whatever the number of rows.
+    title_h, subtitle_h, row_h = 0.4, 0.3 if subtitle else 0, 0.29
+    table_h = row_h * (n_rows + 1)
+    fig_height = title_h + subtitle_h + table_h
+    fig = plt.figure(figsize=(6, fig_height))
+    ax = fig.add_axes([0, 0, 1, 1])
     fig.set_facecolor(BG_COLOR)
     ax.set_facecolor(BG_COLOR)
     ax.axis("off")
 
     # Title and subtitle
-    y_top = 0.95
-    ax.text(0.5, y_top, title, transform=ax.transAxes, fontsize=14, fontweight="bold",
+    ax.text(0.5, 1, title, transform=ax.transAxes, fontsize=14, fontweight="bold",
             color=TEXT_COLOR, ha="center", va="top", fontfamily="monospace")
     if subtitle:
-        ax.text(0.5, y_top - 0.08, subtitle, transform=ax.transAxes, fontsize=9,
+        ax.text(0.5, 1 - title_h / fig_height, subtitle, transform=ax.transAxes, fontsize=9,
                 color="#888888", ha="center", va="top", fontfamily="monospace")
 
     # Build table
-    table = ax.table(cellText=rows, colLabels=headers, loc="center", cellLoc="center")
+    table = ax.table(cellText=rows, colLabels=headers, cellLoc="center",
+                     bbox=[0.04, 0, 0.92, table_h / fig_height])
     table.auto_set_font_size(False)
     table.set_fontsize(10)
-    table.scale(1, 1.6)
 
     for (row, col), cell in table.get_celld().items():
         cell.set_edgecolor(GRID_COLOR)
