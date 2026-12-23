@@ -858,6 +858,22 @@ def get_alert_state(alert_type):
     return dict(row) if row else None
 
 
+def get_alert_snooze(alert_type):
+    """Return {snoozed_at, snoozed_until} for an alert type, or None.
+
+    A NULL ``snoozed_until`` means "until it's switched off".
+    """
+    conn = _get_conn()
+    with conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                "SELECT snoozed_at, snoozed_until FROM alert_snoozes WHERE alert_type = %s",
+                (alert_type,),
+            )
+            row = cur.fetchone()
+    return dict(row) if row else None
+
+
 def set_alert_state(alert_type, fired_at, context=None):
     """Upsert the last-fire record for an alert type.
 

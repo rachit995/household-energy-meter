@@ -46,3 +46,7 @@ coverage/
 data/
 debug/
 tests/
+
+# Supabase CLI
+supabase/.temp/
+supabase/.branches/

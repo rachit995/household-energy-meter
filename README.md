@@ -52,6 +52,8 @@ A self-hosted energy meter monitoring system that reads a prepaid electricity me
 | Night Anomaly | Power > 2.5 kW between 00:00–05:00 IST | 2 hours |
 | Left On | One large appliance: power ≥ 1.5 kW for about 20 minutes | Every 2 hours while on; no reminders 00:00–06:00 IST |
 
+Each real-time alert has snooze buttons (1, 4, 8 or 12 hours; Left On also has "until it's switched off"). A snooze covers that alert type only. When a timed snooze ends and power is still high, the alert is sent again.
+
 Thresholds are derived from the household's appliance catalog (`scraper/appliances.py`) so each number has a narrative justification (e.g. "two major loads overlapping") rather than a magic constant. Update the catalog when appliances change and thresholds follow.
 
 ## Setup
@@ -117,7 +119,18 @@ GitHub delays and drops frequent scheduled runs, so a Supabase project keeps the
 4. Test with `select energy_monitor.dispatch('snapshot');` and check that a run appears in the **Actions** tab
 5. Run `scheduler/02_enable_jobs.sql`
 
-To start a run by hand:
+### 7. Snooze Buttons (optional)
+
+Lets you snooze a power alert from Telegram. Uses the same Supabase project; needs the [Supabase CLI](https://supabase.com/docs/guides/local-development), logged in.
+
+```bash
+uv run python migrations/migrate.py
+uv run python scripts/setup_snooze.py --project-ref <your-project-ref>
+```
+
+It creates a database role limited to one table, stores the function's secrets in Supabase, deploys the function and connects Telegram to it. `--off` disconnects Telegram.
+
+### Start a Run by Hand
 
 1. Go to **Actions** tab
 2. Click **Energy Meter Scraper**
@@ -147,6 +160,8 @@ energy-monitor/
 ├── .github/workflows/
 │   └── scraper.yml           # Started by scheduler/ or by hand
 ├── scheduler/                # SQL for the Supabase clock
+├── supabase/functions/
+│   └── telegram-snooze/      # Handles taps on the alert snooze buttons
 ├── migrations/
 │   ├── 001_initial_schema.sql
 │   ├── 002_readings_and_alert_state.sql
@@ -154,6 +169,7 @@ energy-monitor/
 │   └── migrate.py            # Run pending migrations against DATABASE_URL
 ├── scripts/
 │   ├── bootstrap_ids.py      # One-shot: society name → v2 SITE_ID (+ optional login)
+│   ├── setup_snooze.py       # Turns the snooze buttons on or off
 │   └── probe_api.py          # Dump raw API responses for fixture capture
 ├── scraper/
 │   ├── scraper.py            # Orchestrator + Telegram messages + alert engine
@@ -172,7 +188,7 @@ energy-monitor/
 
 ## Data Storage
 
-Data lives in Neon Postgres across 7 tables plus a migration tracker.
+Data lives in Neon Postgres across 8 tables plus a migration tracker.
 
 ### `daily_readings`
 
@@ -216,6 +232,10 @@ Instantaneous snapshots — one row per 20-minute scrape. Columns include `recor
 ### `alert_state` (Phase 2)
 
 One row per alert type. Stores `last_fired_at` and a JSONB `context` (e.g., last-fired power level). Used by the edge-triggered alert engine to enforce per-type cooldowns across independent GHA runs.
+
+### `alert_snoozes`
+
+One row per snoozed alert type: `snoozed_at`, and `snoozed_until` (NULL means until it's switched off). Written by the `telegram-snooze` function, read by the alert engine.
 
 ### Migrations
 

@@ -85,11 +85,15 @@ energy-monitor/
 | Night Anomaly | Power > 2.5 kW between 00:00 and 05:00 IST | 2 hours |
 | Left On | One large appliance: power ≥ 1.5 kW for about 20 minutes | Every 2 hours while on; no reminders 00:00–06:00 IST |
 
+Each real-time alert has snooze buttons (1, 4, 8 or 12 hours; Left On also has "until it's switched off"). A snooze covers that alert type only. When a timed snooze ends and power is still high, the alert is sent again.
+
+Taps go Telegram → `supabase/functions/telegram-snooze` → `alert_snoozes`. The function checks Telegram's secret header and the chat ID, and its database role (`snooze_writer`) can use that table only. `scripts/setup_snooze.py` sets it all up; re-run it after changing the bot token. The buttons are built in both `scraper.py` and `handler.ts`: change both together. While the webhook is set, `getUpdates` does not work for this bot.
+
 Cooldowns are stored in `alert_state` table so re-firing is suppressed across independent GHA runs. Power thresholds live in `scraper/appliances.py`; cooldowns and timings are constants at the top of `scraper.py`'s Phase 2 section.
 
 ## Data Storage
 
-Data lives in Neon Postgres. 7 tables plus a `schema_migrations` tracker.
+Data lives in Neon Postgres. 8 tables plus a `schema_migrations` tracker.
 
 ### Tables
 
@@ -103,6 +107,7 @@ Data lives in Neon Postgres. 7 tables plus a `schema_migrations` tracker.
 **Phase 2 (20-min high-frequency data):**
 - **`readings`** (BIGSERIAL PK, indexed on `recorded_at DESC`) — one row per snapshot run with instantaneous power, voltage, current, PF, frequency, source, balance. NULL power values are preserved (not defaulted to 0).
 - **`alert_state`** (PK `alert_type`) — last-fire timestamp + JSONB context per alert type; used by the edge-triggered alert engine to enforce cooldowns across stateless GHA runs.
+- **`alert_snoozes`** (PK `alert_type`) — written by the `telegram-snooze` function, only read by the scraper. NULL `snoozed_until` = until power drops below the alert's limit.
 
 ### Integrity Rules (enforced in `storage.py`)
 

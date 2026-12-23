@@ -23,7 +23,7 @@ from storage import (save_daily, save_daily_costs, save_monthly, save_recharge, 
                       claim_portal_recharge_notification, last_recharge_date,
                       # Phase 2: high-frequency readings + edge-triggered alerts
                       save_reading, load_readings, load_previous_reading,
-                      get_alert_state, set_alert_state, clear_alert_state)
+                      get_alert_state, get_alert_snooze, set_alert_state, clear_alert_state)
 from charts import (render_table_image, render_bar_chart, render_spend_chart,
                      render_donut_chart, render_line_chart, render_grouped_bars,
                      render_time_profile_chart)
@@ -1534,9 +1534,12 @@ def send_telegram_photo(photo_buf, caption=""):
         return False
 
 
-def send_telegram_message(text):
+def send_telegram_message(text, buttons=None):
     """Send a message via Telegram Bot API. Returns True on success, False on
-    config-missing / network / HTTP errors. Exceptions are always swallowed."""
+    config-missing / network / HTTP errors. Exceptions are always swallowed.
+
+    ``buttons`` is an optional inline keyboard: rows of
+    ``{"text", "callback_data"}`` dicts."""
     bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
     chat_id = os.getenv("TELEGRAM_CHAT_ID")
 
@@ -1546,6 +1549,8 @@ def send_telegram_message(text):
 
     url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
     payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+    if buttons:
+        payload["reply_markup"] = {"inline_keyboard": buttons}
 
     try:
         resp = requests.post(url, json=payload, timeout=10)
@@ -2324,15 +2329,62 @@ def check_data_staleness_alert(daily_readings, now):
     logger.warning("data_stale alert fired — newest reported day %s is %d days old", newest, lag_days)
 
 
+def _snooze_buttons(alert_type):
+    """Snooze buttons for a power alert. Taps are handled by
+    supabase/functions/telegram-snooze, which rebuilds the same buttons on
+    Undo: change both together."""
+    def button(label, value):
+        return {"text": f"😴 {label}", "callback_data": f"snooze:{alert_type}:{value}"}
+
+    rows = [[button("1 hour", 60), button("4 hours", 240)],
+            [button("8 hours", 480), button("12 hours", 720)]]
+    if alert_type == "left_on":
+        rows.append([button("Until it's switched off", "off")])
+    return rows
+
+
+def _snooze_status(alert_type, threshold, now):
+    """"active" while the alert is snoozed, "ended" when a timed snooze has run
+    out and nothing was sent since, else None.
+
+    After "ended" the alert fires on the next reading above its limit, even if
+    power never dropped in between: the user asked to hear about it again.
+    """
+    try:
+        snooze = get_alert_snooze(alert_type)
+    except Exception as e:
+        # A broken snooze must not silence an alert.
+        logger.warning(f"snooze lookup failed: {type(e).__name__}")
+        return None
+    if not snooze:
+        return None
+
+    until = snooze["snoozed_until"]
+    state = get_alert_state(alert_type)
+    if until is None:
+        if state and state["last_fired_at"] > snooze["snoozed_at"]:
+            return None  # an alert was sent since, so that session is over
+        since = load_readings(snooze["snoozed_at"], now + timedelta(seconds=1))
+        powers = [r["active_power_kw"] for r in since if r.get("active_power_kw") is not None]
+        return None if any(p < threshold for p in powers) else "active"
+    if now < until:
+        return "active"
+    return "ended" if not state or state["last_fired_at"] < until else None
+
+
 def check_high_power_alert(current, now):
     """Fire when power crosses HIGH_POWER_KW_THRESHOLD from below."""
     power = current.get("active_power_kw")
     if power is None or power < HIGH_POWER_KW_THRESHOLD or power > MAX_PLAUSIBLE_POWER_KW:
         return
 
+    snooze = _snooze_status("high_power", HIGH_POWER_KW_THRESHOLD, now)
+    if snooze == "active":
+        return
+
     # Cooldown: have we already fired within the last hour?
     state = get_alert_state("high_power")
-    if state and (now - state["last_fired_at"]) < timedelta(hours=HIGH_POWER_COOLDOWN_HOURS):
+    if snooze != "ended" and state and (now - state["last_fired_at"]) < timedelta(hours=HIGH_POWER_COOLDOWN_HOURS):
         return
 
     # Transition check — was the PREVIOUS reading also above threshold?
@@ -2347,11 +2399,11 @@ def check_high_power_alert(current, now):
     # "fresh edge" is the safer choice when we lack information.
     prev = load_previous_reading(current["recorded_at"])
     prev_power = prev.get("active_power_kw") if prev else None
-    if prev_power is not None and float(prev_power) >= HIGH_POWER_KW_THRESHOLD:
+    if snooze != "ended" and prev_power is not None and float(prev_power) >= HIGH_POWER_KW_THRESHOLD:
         return
 
     msg = f"⚡ Heavy power draw: {float(power):.1f} kW"
-    send_telegram_message(msg)
+    send_telegram_message(msg, _snooze_buttons("high_power"))
     set_alert_state("high_power", now, {"power_kw": float(power)})
 
 
@@ -2374,6 +2426,10 @@ def check_sustained_load_alert(current, now):
     """
     power = current.get("active_power_kw")
     if power is None or power < SUSTAINED_LOAD_KW or power > MAX_PLAUSIBLE_POWER_KW:
+        return
+
+    snooze = _snooze_status("sustained_load", SUSTAINED_LOAD_KW, now)
+    if snooze == "active":
         return
 
     window_start = now - timedelta(hours=2)
@@ -2402,7 +2458,7 @@ def check_sustained_load_alert(current, now):
     # has been continuously above threshold since then, this is the SAME
     # session — don't re-fire until the condition breaks.
     state = get_alert_state("sustained_load")
-    if state:
+    if state and snooze != "ended":
         fired_at = state["last_fired_at"]
         # If any valid sample between fired_at and now dropped below
         # threshold, the condition broke — we can fire again. (The loop
@@ -2418,7 +2474,7 @@ def check_sustained_load_alert(current, now):
 
     avg = sum(float(r["active_power_kw"]) for r in valid) / len(valid)
     msg = f"⏱ Sustained load > {SUSTAINED_LOAD_KW} kW for 2+ hours (avg {avg:.1f} kW)"
-    send_telegram_message(msg)
+    send_telegram_message(msg, _snooze_buttons("sustained_load"))
     set_alert_state("sustained_load", now, {"avg_kw": avg, "samples": len(valid)})
 
 
@@ -2437,19 +2493,23 @@ def check_night_anomaly_alert(current, now):
     if power is None or power < NIGHT_ANOMALY_KW or power > MAX_PLAUSIBLE_POWER_KW:
         return
 
+    snooze = _snooze_status("night_anomaly", NIGHT_ANOMALY_KW, now)
+    if snooze == "active":
+        return
+
     state = get_alert_state("night_anomaly")
-    if state and (now - state["last_fired_at"]) < timedelta(hours=NIGHT_ANOMALY_COOLDOWN_HOURS):
+    if snooze != "ended" and state and (now - state["last_fired_at"]) < timedelta(hours=NIGHT_ANOMALY_COOLDOWN_HOURS):
         return
 
     # Transition check — same rationale as high_power. Use `is not None`
     # explicitly so 0.0 (valid low-draw) isn't conflated with NULL (unknown).
     prev = load_previous_reading(current["recorded_at"])
     prev_power = prev.get("active_power_kw") if prev else None
-    if prev_power is not None and float(prev_power) >= NIGHT_ANOMALY_KW:
+    if snooze != "ended" and prev_power is not None and float(prev_power) >= NIGHT_ANOMALY_KW:
         return
 
     msg = f"🌙 Unusual night draw: {float(power):.1f} kW at {ts_ist:%H:%M}"
-    send_telegram_message(msg)
+    send_telegram_message(msg, _snooze_buttons("night_anomaly"))
     set_alert_state("night_anomaly", now, {"power_kw": float(power)})
 
 
@@ -2500,11 +2560,15 @@ def check_left_on_alert(current, now, rate_card=None):
     if on_for < timedelta(minutes=LEFT_ON_FIRST_MINUTES):
         return
 
+    snooze = _snooze_status("left_on", LEFT_ON_KW, now)
+    if snooze == "active":
+        return
+
     state = get_alert_state("left_on")
     if state and state["last_fired_at"] >= started:
         if now.astimezone(IST).hour in LEFT_ON_QUIET_HOURS:
             return
-        if now - state["last_fired_at"] < timedelta(minutes=LEFT_ON_REMINDER_MINUTES):
+        if snooze != "ended" and now - state["last_fired_at"] < timedelta(minutes=LEFT_ON_REMINDER_MINUTES):
             return
 
     msg = (
@@ -2517,7 +2581,7 @@ def check_left_on_alert(current, now, rate_card=None):
         so_far = sum(hourly) / len(hourly) * on_for.total_seconds() / 3600
         msg += f"Cost: about ₹{per_hour:.0f} an hour, ₹{so_far:.0f} so far.\n"
     msg += "Switch it off if you don't need it."
-    if send_telegram_message(msg):
+    if send_telegram_message(msg, _snooze_buttons("left_on")):
         set_alert_state("left_on", now, {"since": started.isoformat(), "power_kw": float(power)})
 
 
