@@ -28,7 +28,7 @@ from scraper import (
     _build_balance_runway_image, _build_bill_split_image,
     _build_week_vs_week_image, _build_balance_journey_image,
     _build_monthly_trend_image, _build_recharge_intervals_image,
-    _compute_recharge_effectiveness,
+    _compute_recharge_effectiveness, combine_split_recharges,
     SEASON_HINTS,
 )
 from storage import load_portal_recharges, detect_new_recharges
@@ -137,6 +137,7 @@ def main():
     # === RECHARGE ANALYSIS ===
     print("\n--- Recharge Analysis ---")
     if portal_recharges:
+        portal_recharges = combine_split_recharges(portal_recharges)
         fake_new = [{"date": portal_recharges[0]["date"], "amount": float(portal_recharges[0]["amount"]), "type": portal_recharges[0].get("type", "")}]
         effectiveness = _compute_recharge_effectiveness(portal_recharges, daily_readings)
         send("Recharge Analysis", build_recharge_analysis(

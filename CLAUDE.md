@@ -105,6 +105,7 @@ Gotchas that are load-bearing in `normalizer_v2.py`:
 - `sourceRunning` widened to `0`=EB, `1`=DG, `2`=Solar, `3`=Wind, and is now an **int** (v1 sent strings).
 - `date_Time` (last sync) has arrived both as `05-01-2030 09:21:27` and `5/1/2030 9:21:7`. `parse_last_sync` accepts either; if it returns None the stall alerts go silent.
 - A `ProfileDaily` row dated X carries `previousDayDuduction*` for day **X-1**. Costs are stored from these dated rows, never from "yesterday" by the clock.
+- One recharge entry holds at most 9,999, so 10,000 arrives as 9,999 + 1 on the same day. `combine_split_recharges` joins them for messages and charts; the tables keep the vendor's entries.
 - `ProfileDaily` rows are midnight *opening* snapshots, same as v1's `CurrentMonthAllUnitView`: consume during day X is `reading[X+1] - reading[X]`.
 
 ⚠️ Some vendor endpoints return far more than the app displays, including fields

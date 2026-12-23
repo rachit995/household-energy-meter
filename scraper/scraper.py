@@ -900,6 +900,37 @@ def _build_appliance_guide_image(eb_rate, fix_charge=None):
     )
 
 
+# The vendor records at most this much per entry, so a larger recharge arrives
+# as several same-day entries (10,000 becomes 9,999 + 1).
+RECHARGE_ENTRY_CAP = 9999
+
+
+def _recharge_date(r):
+    d = r["date"]
+    return d if isinstance(d, date) else datetime.strptime(d, "%Y-%m-%d").date()
+
+
+def combine_split_recharges(recharges):
+    """Join the same-day parts of a recharge that hit RECHARGE_ENTRY_CAP.
+
+    Order is kept. Same-day recharges with no capped entry stay separate:
+    those really are separate payments. For messages and charts only; storage
+    keeps the vendor's own entries.
+    """
+    capped = {_recharge_date(r) for r in recharges if float(r["amount"]) == RECHARGE_ENTRY_CAP}
+    out, joined = [], {}
+    for r in recharges:
+        day = _recharge_date(r)
+        if day in joined:
+            joined[day]["amount"] = float(joined[day]["amount"]) + float(r["amount"])
+            continue
+        r = dict(r)
+        out.append(r)
+        if day in capped:
+            joined[day] = r
+    return out
+
+
 def _build_recharge_table_image(all_recharges, intervals):
     """Build recharge history as table image. Returns BytesIO or None."""
     if not all_recharges:
@@ -917,7 +948,7 @@ def _build_recharge_table_image(all_recharges, intervals):
             days_str = ""
         rows.append([f"₹{float(r['amount']):,.0f}", date_str, r.get("type", ""), days_str])
     return render_table_image(
-        "Last 10 Recharges", "How long each recharge lasted (* = ongoing)",
+        f"Last {len(rows)} Recharges", "How long each recharge lasted (* = ongoing)",
         ["Amount", "Date", "Type", "Lasted"], rows,
         col_alignments=["right", "left", "left", "right"],
     )
@@ -2549,24 +2580,29 @@ def _process_portal_recharges(portal_recharges, balance, daily_readings, now=Non
     stored = load_portal_recharges()
     new_recharges = detect_new_recharges(portal_recharges, stored)
 
+    # The small remainder can be entered after its capped part was already
+    # announced. It is not a new recharge, so don't message again.
+    announced = {_recharge_date(s) for s in stored or [] if float(s["amount"]) == RECHARGE_ENTRY_CAP}
+    new_recharges = [r for r in new_recharges if _recharge_date(r) not in announced]
+
     if new_recharges:
-        newest = new_recharges[0]
+        newest_day = max(_recharge_date(r) for r in new_recharges)
+        # Claim on the vendor's own entry, the row that is stored.
+        newest = max((r for r in new_recharges if _recharge_date(r) == newest_day), key=lambda r: float(r["amount"]))
         if claim_portal_recharge_notification(newest):
-            effectiveness = _compute_recharge_effectiveness(portal_recharges, daily_readings, now=now)
+            recharges = combine_split_recharges(portal_recharges)
+            effectiveness = _compute_recharge_effectiveness(recharges, daily_readings, now=now)
 
             analysis_msg = build_recharge_analysis(
-                new_recharges, portal_recharges, balance, daily_readings,
+                combine_split_recharges(new_recharges), recharges, balance, daily_readings,
                 effectiveness=effectiveness, now=now,
             )
             send_telegram_message(analysis_msg)
 
-            table_intervals = []
-            for i in range(len(portal_recharges) - 1):
-                d1 = portal_recharges[i]["date"] if isinstance(portal_recharges[i]["date"], date) else datetime.strptime(portal_recharges[i]["date"], "%Y-%m-%d").date()
-                d2 = portal_recharges[i + 1]["date"] if isinstance(portal_recharges[i + 1]["date"], date) else datetime.strptime(portal_recharges[i + 1]["date"], "%Y-%m-%d").date()
-                table_intervals.append((d1 - d2).days)
+            days = [_recharge_date(r) for r in recharges]
+            table_intervals = [(newer - older).days for newer, older in zip(days, days[1:])]
 
-            recharge_img = _build_recharge_table_image(portal_recharges, table_intervals)
+            recharge_img = _build_recharge_table_image(recharges, table_intervals)
             if recharge_img:
                 send_telegram_photo(recharge_img)
             effectiveness_img = _build_recharge_intervals_image(effectiveness)
