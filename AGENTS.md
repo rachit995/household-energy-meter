@@ -8,13 +8,13 @@ This is an energy meter monitoring system that:
 3. **Notifies** via Telegram bot (morning, afternoon, evening, weekly, monthly reports)
 4. **Alerts** on anomalies — daily (spikes, DG usage, rate changes, low balance) and real-time (heavy draw, sustained load, night anomalies)
 5. **Stores** historical data in Neon Postgres
-6. **Runs** on GitHub Actions cron (free tier, unlimited for public repos)
+6. **Runs** on GitHub Actions (free for public repos), started on time by a Supabase `pg_cron` job (see `scheduler/`)
 
 ## Tech Stack
 
 | Component | Technology | Hosting |
 |-----------|------------|---------|
-| Scraper | Python + requests (JSON API client) + Sentry | GitHub Actions (cron) |
+| Scraper | Python + requests (JSON API client) + Sentry | GitHub Actions |
 | Notifications | Telegram Bot API | — |
 | Data Storage | Neon Postgres | Neon free tier |
 | Python Deps | uv | Local / CI |
@@ -24,7 +24,7 @@ This is an energy meter monitoring system that:
 ```
 energy-monitor/
 ├── .github/workflows/
-│   └── scraper.yml             # Cron: morning + afternoon + evening + weekly + monthly
+│   └── scraper.yml             # workflow_dispatch only; started by scheduler/
 ├── migrations/
 │   ├── 001_initial_schema.sql  # Schema definitions (numbered SQL files)
 │   └── migrate.py              # Runs pending migrations against DATABASE_URL
@@ -105,7 +105,7 @@ Data lives in Neon Postgres. 7 tables plus a `schema_migrations` tracker.
 
 ### Integrity Rules (enforced in `storage.py`)
 
-- `daily_readings`: max-preserve for all 4 meter fields (portal resets to 0 at midnight, never overwrite non-zero with lower value). Balance uses midnight-reset guard: existing balance is kept if the new value is NULL, 0, or < 10% of existing. Cost fields never overwrite non-zero with zero or NULL.
+- `daily_readings`: max-preserve for all 4 meter fields (portal resets to 0 at midnight, never overwrite non-zero with lower value). Balance uses midnight-reset guard: existing balance is kept if the new value is NULL, 0, or < 10% of existing. Cost fields are replaced by the vendor's dated values for days that report a total.
 - `monthly_summaries`: `ON CONFLICT DO NOTHING` on month — write-once.
 - `recharges`: ±₹1 tolerance dedup, portal entries shadow balance-jump within ±2 days.
 - `portal_recharges`: full replace in a single transaction (atomic DELETE + INSERTs).

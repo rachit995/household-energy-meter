@@ -47,7 +47,7 @@ Two vendor quirks are load-bearing here:
 """
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -244,6 +244,16 @@ def extract_daily_readings(profile_daily: list | None) -> list[dict]:
             "eb_active_reading": _parse_decimal(row.get("activePowerConsumedEB")),
             "dg_active_reading": _parse_decimal(row.get("activePowerConsumedDG")),
         }
+    # A row's previousDay* deductions describe the day before it.
+    for row in profile_daily or []:
+        d = _parse_profile_date(row)
+        prev = staged.get(d - timedelta(days=1)) if d else None
+        cost = _extract_deduction(row, "previousDayDuduction")
+        # A zero/absent total means "not reported", not "spent nothing".
+        if prev is not None and cost["total"]:
+            prev["eb_cost"] = cost["eb"]
+            prev["dg_cost"] = cost["dg"]
+            prev["fix_charge_cost"] = cost["fix_charge"]
     ordered = sorted(staged.values(), key=lambda r: r["date"])
     out: list[dict] = []
     for i, row in enumerate(ordered):
@@ -267,6 +277,9 @@ def extract_daily_readings(profile_daily: list | None) -> list[dict]:
             "eb_active_consume": eb_active_consume,
             "dg_active_reading": row["dg_active_reading"],
             "dg_active_consume": dg_active_consume,
+            "eb_cost": row.get("eb_cost"),
+            "dg_cost": row.get("dg_cost"),
+            "fix_charge_cost": row.get("fix_charge_cost"),
         })
     return out
 

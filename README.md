@@ -6,13 +6,14 @@ A self-hosted energy meter monitoring system that reads a prepaid electricity me
 
 | Component | Technology | Hosting |
 |-----------|------------|---------|
-| Scraper | Python + requests (undocumented vendor JSON API) | GitHub Actions (cron) |
+| Scraper | Python + requests (undocumented vendor JSON API) | GitHub Actions |
+| Clock | `pg_cron` starting the workflow | Supabase free tier |
 | Notifications | Telegram Bot API | — |
 | Error Monitoring | Sentry (cron monitors + exception capture) | Sentry free tier |
 | Data Storage | Neon Postgres | Neon free tier |
 | Python Deps | uv | Local / CI |
 
-**Total cost: $0/month** — GitHub Actions free tier (unlimited for public repos) + Neon free tier.
+**Total cost: $0/month** — GitHub Actions free tier (unlimited for public repos) + Neon free tier + Supabase free tier.
 
 ## Reports
 
@@ -105,9 +106,17 @@ Go to **Settings** > **Secrets and variables** > **Actions** and add these under
 | `DATABASE_URL` | Neon Postgres connection string |
 | `SENTRY_DSN` | *(optional)* Sentry project DSN for private error monitoring + cron health |
 
-### 6. Enable GitHub Actions
+### 6. Start Runs on Time
 
-The workflow runs automatically on schedule. To test manually:
+GitHub delays and drops frequent scheduled runs, so a Supabase project keeps the time and starts the workflow.
+
+1. Create a fine-grained GitHub token limited to this repository, with **Actions: Read and write**. Note its expiry date: runs stop when it expires
+2. In Supabase, enable `pg_cron` and `pg_net`, then add the token under **Vault** as `energy_github_token`
+3. In the SQL editor, run `scheduler/01_dispatch_function.sql` (set your own repository in the URL)
+4. Test with `select energy_monitor.dispatch('snapshot');` and check that a run appears in the **Actions** tab
+5. Run `scheduler/02_enable_jobs.sql`
+
+To start a run by hand:
 
 1. Go to **Actions** tab
 2. Click **Energy Meter Scraper**
@@ -135,7 +144,8 @@ uv run python scraper/test_messages.py       # Send all message types
 ```
 energy-monitor/
 ├── .github/workflows/
-│   └── scraper.yml           # Cron: morning + afternoon + evening + weekly + monthly
+│   └── scraper.yml           # Started by scheduler/ or by hand
+├── scheduler/                # SQL for the Supabase clock
 ├── migrations/
 │   ├── 001_initial_schema.sql
 │   ├── 002_readings_and_alert_state.sql
@@ -180,7 +190,7 @@ One row per day. Meter readings, consumption, balance, and cost breakdown.
 | `fix_charge_cost` | NUMERIC(10,2) | Daily fixed charge (₹) |
 | `updated_at` | TIMESTAMPTZ | Last write timestamp |
 
-**Upsert rules**: meter readings use max-preserve (portal resets to 0 at midnight, never overwrite non-zero with lower value). Balance always updates to latest. Cost fields never overwrite non-zero with zero or NULL.
+**Upsert rules**: meter readings use max-preserve (portal resets to 0 at midnight, never overwrite non-zero with lower value). Balance always updates to latest. Cost fields are replaced by the vendor's dated values for days that report a total.
 
 ### `monthly_summaries`
 

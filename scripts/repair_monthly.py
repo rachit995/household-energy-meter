@@ -39,6 +39,7 @@ from dotenv import load_dotenv
 load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
 
 from api_client_v2 import SmartGridClientV2
+from clock import today_ist
 from normalizer_v2 import normalize
 from storage import _get_conn
 
@@ -175,7 +176,7 @@ def main() -> None:
 
     readings = load_local_readings()
     current = existing_rows()
-    anchor = dt.date.today()
+    anchor = today_ist()
     # Default to the two most recent complete months — the only ones the API
     # carries an eb/dg/fix split for, so the only ones this can fully rebuild.
     targets = args.apply or [

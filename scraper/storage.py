@@ -11,7 +11,9 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 import psycopg2
-from psycopg2.extras import Json, RealDictCursor
+from psycopg2.extras import Json, RealDictCursor, execute_values
+
+from clock import today_ist
 
 logger = logging.getLogger(__name__)
 
@@ -159,55 +161,45 @@ def save_daily(daily_readings):
     logger.info(f"Saved {len(daily_readings)} daily readings")
 
 
-def save_daily_costs(date_obj, eb_cost, dg_cost, fix_charge):
-    """Save cost breakdown for a single day. Never overwrites non-zero with zero OR NULL."""
-    if isinstance(date_obj, str):
-        d = datetime.strptime(date_obj, "%Y-%m-%d").date()
-    elif isinstance(date_obj, date):
-        d = date_obj
-    else:
-        logger.warning(f"Unsupported date type for save_daily_costs: {type(date_obj)}")
-        return False
+def save_daily_costs(daily_readings):
+    """Store the vendor's dated cost split for each day that carries one.
+
+    Days without a cost split are left alone. Where there is one it replaces
+    what is stored, zeros included: a day with no DG use really cost 0, and
+    keeping an older non-zero value would preserve a misfiled cost.
+    """
+    rows = [
+        (r["date"], r.get("eb_cost"), r.get("dg_cost"), r.get("fix_charge_cost"))
+        for r in daily_readings
+        if r.get("eb_cost") is not None
+    ]
+    if not rows:
+        return 0
 
     conn = _get_conn()
     with conn:
         with conn.cursor() as cur:
-            # Ensure row exists first (UPDATE returns 0 rows otherwise)
-            cur.execute("SELECT 1 FROM daily_readings WHERE date = %s", (d,))
-            if not cur.fetchone():
-                logger.warning(f"No daily reading for {d}, cannot save costs")
-                return False
-
-            cur.execute(
+            updated = execute_values(
+                cur,
                 """
-                UPDATE daily_readings SET
-                    eb_cost = CASE
-                        WHEN eb_cost IS NOT NULL AND eb_cost <> 0
-                             AND (%s IS NULL OR %s = 0) THEN eb_cost
-                        ELSE %s
-                    END,
-                    dg_cost = CASE
-                        WHEN dg_cost IS NOT NULL AND dg_cost <> 0
-                             AND (%s IS NULL OR %s = 0) THEN dg_cost
-                        ELSE %s
-                    END,
-                    fix_charge_cost = CASE
-                        WHEN fix_charge_cost IS NOT NULL AND fix_charge_cost <> 0
-                             AND (%s IS NULL OR %s = 0) THEN fix_charge_cost
-                        ELSE %s
-                    END,
+                UPDATE daily_readings AS d SET
+                    eb_cost = v.eb,
+                    dg_cost = COALESCE(v.dg, d.dg_cost),
+                    fix_charge_cost = COALESCE(v.fix, d.fix_charge_cost),
                     updated_at = now()
-                WHERE date = %s
+                FROM (VALUES %s) AS v (date, eb, dg, fix)
+                WHERE d.date = v.date
+                  AND (d.eb_cost, d.dg_cost, d.fix_charge_cost) IS DISTINCT FROM
+                      (v.eb, COALESCE(v.dg, d.dg_cost), COALESCE(v.fix, d.fix_charge_cost))
+                RETURNING d.date
                 """,
-                (
-                    eb_cost, eb_cost, eb_cost,
-                    dg_cost, dg_cost, dg_cost,
-                    fix_charge, fix_charge, fix_charge,
-                    d,
-                ),
+                rows,
+                template="(%s::date, %s::numeric(10,2), %s::numeric(10,2), %s::numeric(10,2))",
+                page_size=len(rows),
+                fetch=True,
             )
-    logger.info(f"Saved daily costs for {d}")
-    return True
+    logger.info(f"Daily costs: {len(updated)} of {len(rows)} days changed")
+    return len(updated)
 
 
 def load_daily_readings(year_month):
@@ -528,7 +520,7 @@ def cleanup_duplicate_recharges():
 
 def save_portal_recharges(recharges):
     """Full replace of portal_recharges table. Atomic DELETE + INSERTs."""
-    today = date.today()
+    today = today_ist()
     conn = _get_conn()
     with conn:
         with conn.cursor() as cur:
@@ -600,7 +592,7 @@ def save_rates(rates):
                 INSERT INTO rates (date, eb_rate, dg_rate, fix_charge)
                 VALUES (%s, %s, %s, %s)
                 """,
-                (date.today(), new_eb, new_dg, new_fix),
+                (today_ist(), new_eb, new_dg, new_fix),
             )
     logger.debug(f"Saved rate change: eb={new_eb} dg={new_dg} fix={new_fix}")
 

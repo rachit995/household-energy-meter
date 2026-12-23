@@ -8,13 +8,14 @@ This is an energy meter monitoring system that:
 3. **Notifies** via Telegram bot (morning, afternoon, evening, weekly, monthly reports)
 4. **Alerts** on anomalies — daily (spikes, DG usage, rate changes, low balance) and real-time (heavy draw, sustained load, night anomalies)
 5. **Stores** historical data in Neon Postgres
-6. **Runs** on GitHub Actions cron (free tier, unlimited for public repos)
+6. **Runs** on GitHub Actions (free for public repos), started on time by a Supabase `pg_cron` job
 
 ## Tech Stack
 
 | Component | Technology | Hosting |
 |-----------|------------|---------|
-| Scraper | Python + requests (JSON API client) + Sentry | GitHub Actions (cron) |
+| Scraper | Python + requests (JSON API client) + Sentry | GitHub Actions |
+| Clock | `pg_cron` + `pg_net` + Vault | Supabase free tier |
 | Notifications | Telegram Bot API | — |
 | Data Storage | Neon Postgres | Neon free tier |
 | Python Deps | uv | Local / CI |
@@ -24,7 +25,10 @@ This is an energy meter monitoring system that:
 ```
 energy-monitor/
 ├── .github/workflows/
-│   └── scraper.yml             # Cron: morning + afternoon + evening + weekly + monthly
+│   └── scraper.yml             # workflow_dispatch only; started by scheduler/
+├── scheduler/                  # SQL applied to Supabase, not to Neon
+│   ├── 01_dispatch_function.sql # Function that starts the workflow
+│   └── 02_enable_jobs.sql      # The four pg_cron jobs
 ├── migrations/
 │   ├── 001_initial_schema.sql  # Schema definitions (numbered SQL files)
 │   └── migrate.py              # Runs pending migrations against DATABASE_URL
@@ -39,6 +43,7 @@ energy-monitor/
 │   ├── normalizer_v2.py        # v2 API → 13-tuple adapter — ACTIVE
 │   ├── api_client.py           # v1 client (retired host, kept for reference)
 │   ├── normalizer.py           # v1 adapter; still supplies shared helpers to v2
+│   ├── clock.py                # today_ist() — use instead of date.today()
 │   ├── storage.py              # Postgres persistence layer (psycopg2)
 │   ├── power_factor.py         # Reactive-overhead KPI (kVAh billed vs kWh used)
 │   ├── charts.py               # Matplotlib chart/table image generators
@@ -60,7 +65,8 @@ energy-monitor/
 Base: `https://sgsapi.krutigroup.in/api/v1` — reverse-engineered from
 `com.SmartGridSoft.app` v1.0.8, a Capacitor/Ionic rewrite. The API surface lives in
 the bundled Angular JS under `assets/public/`, **not** in the dex, so a Java
-decompile finds nothing; grep the JS bundles instead.
+decompile finds nothing; grep the JS bundles instead. Checked again against
+v1.0.19: same host and login, every endpoint below still present.
 
 **Auth is mandatory** (this is the main break from v1). `POST Auth/CustomerLogin`
 with `{userName, password, site_Id, deviceType:"APP"}` returns `token` +
@@ -80,12 +86,25 @@ refreshtoken, objResponse}`. `status` is 200 Success / 201 Duplicate / 400 Failu
 | `DataEntry/tbl_ForcefullDeductionGetBy_Meter_Id` | `Meter_Id` | all | Manual adjustments |
 | `AdminPortal/tbl_SiteDetailsGetAll` | `IsActive` | 21 | Site list — **no auth** (used by the login screen) |
 
+Added in v1.0.19, **not used by the scraper yet**:
+
+| Endpoint | Params | Purpose |
+|----------|--------|---------|
+| `Billing/GetNewBillingReportByMeterId` | `meterId`, `month`, `year` | Itemised monthly bill as `{message, fileName, pdfBase64}` — no envelope. The PDF names the account holder: never commit one |
+| `DataEntry/GetMeterArrerAmountByMeter_ID` | `Meter_Id` | Arrears |
+| `Notification/GetAllByUnitAndSite` | `site_Id`, `unit_Id`, `cluster_Id` | Vendor's own low-balance and recharge notices |
+
+`ICICI/*` (payments) and `Auth/GetLoginCredentials` change state or send
+credentials: do not call them. `Accusleek/*` is for a different meter type.
+
 Gotchas that are load-bearing in `normalizer_v2.py`:
 
 - **Billing is on apparent power (kVAh), not active power.** `previousDayDuductionEB / electricityChargesPerUnitS1` reproduces the day-over-day delta of `apprantPowerConsumedEB` to the whole unit. Use the `apprant*` fields as meter readings.
 - **Vendor typos are load-bearing**: `currentDayDeductionFixChrages` and `currentMonthDeductionFixChrages` are misspelled, but `previousDayDeductionFixCharges` is not. ProfileDaily uses `Duduction` and `apprantPowerConsumeDG` (no `d`). `normalizer_v2._pick` tries every spelling.
 - `monthDeductionTotal_3rd` … `_11th` mean "N months back" (verified against `monthly_summaries`).
 - `sourceRunning` widened to `0`=EB, `1`=DG, `2`=Solar, `3`=Wind, and is now an **int** (v1 sent strings).
+- `date_Time` (last sync) has arrived both as `05-01-2030 09:21:27` and `5/1/2030 9:21:7`. `parse_last_sync` accepts either; if it returns None the stall alerts go silent.
+- A `ProfileDaily` row dated X carries `previousDayDuduction*` for day **X-1**. Costs are stored from these dated rows, never from "yesterday" by the clock.
 - `ProfileDaily` rows are midnight *opening* snapshots, same as v1's `CurrentMonthAllUnitView`: consume during day X is `reading[X+1] - reading[X]`.
 
 ⚠️ Some vendor endpoints return far more than the app displays, including fields
@@ -93,6 +112,8 @@ that are clearly not meant to be public. Treat every raw response as sensitive:
 never commit a captured payload, and use only the fields the scraper needs.
 
 ## Reports & Snapshots
+
+Times are kept from outside GitHub: a Supabase `pg_cron` job calls the workflow's `workflow_dispatch` at each time below (see `scheduler/`). GitHub's own `schedule:` trigger is not used because it delays and drops frequent runs. A change of time must be made in `scheduler/02_enable_jobs.sql` and `_CRON_CONFIGS` in `scraper.py` together. Runners use UTC, so take "today" from `clock.today_ist()`.
 
 | Mode | Schedule | Content |
 |------|----------|---------|
@@ -148,7 +169,7 @@ Data lives in Neon Postgres. 7 tables plus a `schema_migrations` tracker.
 
 ### Integrity Rules (enforced in `storage.py`)
 
-- `daily_readings`: max-preserve for all 4 meter fields (portal resets to 0 at midnight, never overwrite non-zero with lower value). Balance uses midnight-reset guard: existing balance is kept if the new value is NULL, 0, or < 10% of existing. Cost fields never overwrite non-zero with zero or NULL.
+- `daily_readings`: max-preserve for all 4 meter fields (portal resets to 0 at midnight, never overwrite non-zero with lower value). Balance uses midnight-reset guard: existing balance is kept if the new value is NULL, 0, or < 10% of existing. Cost fields are replaced by the vendor's dated values (zeros included) for every day in the 60-day window that reports a total; other days are left alone.
 - `monthly_summaries`: `ON CONFLICT DO NOTHING` on month — write-once.
 - `recharges`: ±₹1 tolerance dedup, portal entries shadow balance-jump within ±2 days.
 - `portal_recharges`: full replace in a single transaction (atomic DELETE + INSERTs).
@@ -216,6 +237,10 @@ uv run pytest tests/ -v                      # Unit + contract + golden tests
 - Check GitHub Actions logs
 - Verify credentials in GitHub secrets/variables, including `DATABASE_URL`
 - Test locally with `uv run python scraper/scraper.py`
+
+### Runs stop or arrive late
+- In Supabase, `select created, status_code, content from net._http_response order by created desc limit 10;` shows GitHub's answers. 401 means the token in Vault (`energy_github_token`) expired: create a new one and update the secret
+- `select * from cron.job_run_details order by start_time desc limit 10;` shows whether the jobs fired
 
 ### Telegram not sending
 - Verify `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` are set

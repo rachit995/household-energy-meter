@@ -18,7 +18,8 @@ row dated X carries ``previousDayDuduction*`` for day **X-1**. Verified against
 silently shift every cost by a day, so it is asserted below.
 
 Safe to re-run. ``save_daily`` max-preserves readings and ``save_daily_costs``
-never overwrites a non-zero cost with zero/NULL, so replaying is idempotent.
+writes the same dated costs each time, so replaying is idempotent. Report runs
+store the same costs; this script is for replaying the window by hand.
 
 Usage:
     uv run python scripts/backfill_v2.py --dry-run   # report only, writes nothing
@@ -27,7 +28,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import datetime as dt
 import logging
 import os
 import sys
@@ -55,52 +55,8 @@ from storage import (
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 logger = logging.getLogger("backfill")
 
-# ProfileDaily deduction fields -> (vendor spelling, our column meaning).
 # "Duduction" is the vendor's typo and is load-bearing.
-_DED_EB = "previousDayDuductionEB"
-_DED_DG = "previousDayDuductionDG"
-_DED_FIX = "previousDayDuductionFixCharges"
 _DED_TOTAL = "previousDayDuductionTotal"
-
-
-def _dec(v):
-    return None if v is None else Decimal(str(v))
-
-
-def _profile_date(row) -> dt.date | None:
-    raw = row.get("profileDateInt")
-    if not raw:
-        return None
-    try:
-        return dt.datetime.strptime(str(int(raw)), "%Y%m%d").date()
-    except (ValueError, TypeError):
-        return None
-
-
-def build_cost_rows(profile_daily):
-    """Map ProfileDaily rows to (date, eb, dg, fix) for the day they describe.
-
-    Row X reports the deductions for day X-1, so the cost is attributed to
-    ``date(X) - 1 day``. Rows with a zero/absent total are skipped: the vendor
-    only began populating these fields at the v2 cutover (2026-06-30), and a
-    zero there means "not reported", not "spent nothing".
-    """
-    out = []
-    for row in profile_daily or []:
-        d = _profile_date(row)
-        if d is None:
-            continue
-        total = row.get(_DED_TOTAL)
-        if not total:
-            continue
-        out.append({
-            "date": d - dt.timedelta(days=1),
-            "eb": _dec(row.get(_DED_EB)),
-            "dg": _dec(row.get(_DED_DG)),
-            "fix": _dec(row.get(_DED_FIX)),
-            "total": _dec(total),
-        })
-    return out
 
 
 def assert_attribution(profile_daily, meter_snapshot):
@@ -152,7 +108,7 @@ def main() -> None:
 
     tup = normalize(responses)
     daily_readings, portal_recharges = tup[6], tup[11]
-    cost_rows = build_cost_rows(profile_daily)
+    cost_rows = [r for r in daily_readings if r["eb_cost"] is not None]
 
     before = db_state()
     api_days = {r["date"] for r in daily_readings}
@@ -172,16 +128,12 @@ def main() -> None:
     if args.dry_run:
         print("\n--dry-run: nothing written.")
         for c in cost_rows[:5]:
-            print(f"   would set {c['date']}  eb={c['eb']} dg={c['dg']} fix={c['fix']} (total {c['total']})")
+            print(f"   would set {c['date']}  eb={c['eb_cost']} dg={c['dg_cost']} fix={c['fix_charge_cost']}")
         return
 
     save_daily(daily_readings)
 
-    written = 0
-    for c in cost_rows:
-        if save_daily_costs(c["date"], c["eb"], c["dg"], c["fix"]):
-            written += 1
-    logger.info("Wrote cost breakdown for %d/%d days", written, len(cost_rows))
+    save_daily_costs(daily_readings)
 
     # Order matters: portal entries are authoritative and must land BEFORE
     # balance-jump detection, otherwise save_recharge's ±2-day shadow check

@@ -28,6 +28,7 @@ from charts import (render_table_image, render_bar_chart, render_spend_chart,
                      render_donut_chart, render_line_chart, render_grouped_bars,
                      render_time_profile_chart)
 from api_client_v2 import SmartGridClientV2
+from clock import IST, today_ist
 from normalizer_v2 import normalize
 from power_factor import compute_pf, format_block, project_annual_saving
 from appliances import (
@@ -40,12 +41,10 @@ from appliances import (
 )
 
 load_dotenv()
-from datetime import date, datetime, timezone, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 import re
 import sentry_sdk
-
-IST = timezone(timedelta(hours=5, minutes=30))
 
 # ---------------------------------------------------------------------------
 # Sentry — private error monitoring (public GHA logs can't show tracebacks)
@@ -491,7 +490,7 @@ def check_recharge_prediction(balance, daily_readings):
     if balance is None or not daily_readings:
         return None
 
-    today_date = date.today()
+    today_date = today_ist()
     week_ago = today_date - timedelta(days=7)
     _, consumption_days = _build_daily_spends(daily_readings, week_ago, today_date)
 
@@ -671,7 +670,7 @@ def _dg_premium_str(dg_cost, rate_card):
 
 def _build_wow_line(daily_readings):
     """Build week-over-week comparison line for evening message."""
-    today_date = date.today()
+    today_date = today_ist()
     # Need at least Wednesday (3 days of current week)
     this_monday = today_date - timedelta(days=today_date.weekday())
     _, this_week = _build_daily_spends(daily_readings, this_monday, today_date)
@@ -766,7 +765,7 @@ def build_recharge_advisor(balance, daily_readings, now=None):
 
 def check_spending_trend(daily_readings):
     """Alert if current month pace differs significantly from last month."""
-    today_date = date.today()
+    today_date = today_ist()
     if today_date.day < 5 or today_date.day not in (7, 14, 21, 28):
         return None
 
@@ -843,7 +842,7 @@ def _build_spend_chart_image(consumption_days, balance):
 
     avg_daily = avg
     days_left = int(float(balance) / avg_daily) if avg_daily > 0 and balance else 0
-    zero_date = (date.today() + timedelta(days=days_left)).strftime("%d %b") if days_left > 0 else "—"
+    zero_date = (today_ist() + timedelta(days=days_left)).strftime("%d %b") if days_left > 0 else "—"
 
     return render_spend_chart(
         "Daily Spend",
@@ -856,7 +855,7 @@ def _build_balance_forecast(balance, daily_readings):
     """Build balance forecast text for weekly/monthly reports."""
     if not balance or balance <= 0 or not daily_readings:
         return ""
-    today_date = date.today()
+    today_date = today_ist()
     two_weeks_ago = today_date - timedelta(days=14)
     _, consumption_days = _build_daily_spends(daily_readings, two_weeks_ago, today_date)
     if len(consumption_days) < 5:
@@ -907,7 +906,7 @@ def _build_recharge_table_image(all_recharges, intervals):
         r_date = r["date"] if isinstance(r["date"], date) else datetime.strptime(r["date"], "%Y-%m-%d").date()
         date_str = r_date.strftime("%d %b %y")
         if i == 0:
-            days_since = (date.today() - r_date).days
+            days_since = (today_ist() - r_date).days
             days_str = f"{days_since}d*"
         elif (i - 1) < len(intervals):
             days_str = f"{intervals[i - 1]}d"
@@ -938,7 +937,7 @@ def _build_balance_runway_image(daily_readings, balance):
     """Chart 1: Balance line chart with projection to ₹0."""
     if not balance or balance <= 0 or not daily_readings:
         return None
-    today_date = date.today()
+    today_date = today_ist()
     two_weeks_ago = today_date - timedelta(days=14)
     relevant = [r for r in daily_readings if two_weeks_ago <= r["date"] <= today_date and r["balance"] is not None]
     if len(relevant) < 5:
@@ -992,7 +991,7 @@ def _build_bill_split_image(deductions, rate_card, title="Bill Composition"):
 
 def _build_daily_spend_trend_image(daily_readings, rate_card=None):
     """Bar chart of last 14 days' total spend with today highlighted."""
-    today_date = date.today()
+    today_date = today_ist()
     start = today_date - timedelta(days=13)
     _, consumption_days = _build_daily_spends(daily_readings, start, today_date)
     if len(consumption_days) < 3:
@@ -1014,7 +1013,7 @@ def _build_daily_spend_trend_image(daily_readings, rate_card=None):
 
 def _build_week_vs_week_image(daily_readings):
     """Chart 3: Side-by-side bars for this week vs last week."""
-    today_date = date.today()
+    today_date = today_ist()
     day_names = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
     this_monday = today_date - timedelta(days=today_date.weekday())
@@ -1361,7 +1360,7 @@ def check_consumption_spike(today_deductions, daily_readings, rate_card=None):
     adjusted_today = today_total + fix
 
     threshold = float(os.getenv("SPIKE_THRESHOLD", "1.5"))
-    today_date = date.today()
+    today_date = today_ist()
     week_ago = today_date - timedelta(days=7)
     _, consumption_days = _build_daily_spends(daily_readings, week_ago, today_date - timedelta(days=1))
 
@@ -1406,7 +1405,7 @@ def check_dg_usage(today_deductions, rate_card, daily_readings=None):
 
         # Month-to-date DG context (Feature 2)
         if daily_readings:
-            today_date = date.today()
+            today_date = today_ist()
             month_start = today_date.replace(day=1)
             month_readings = [r for r in daily_readings if month_start <= r["date"] <= today_date]
             dg_days_mtd = sum(1 for r in month_readings if r.get("dg_consume") and r["dg_consume"] > 0)
@@ -1552,7 +1551,7 @@ def _yesterday_comparison(prev_day, daily_readings, rate_card):
     if yesterday_elec <= 0:
         return ""
 
-    yesterday_date = date.today() - timedelta(days=1)
+    yesterday_date = today_ist() - timedelta(days=1)
     week_ago = yesterday_date - timedelta(days=7)
     _, consumption_days = _build_daily_spends(daily_readings, week_ago, yesterday_date)
     if len(consumption_days) < 2:
@@ -1641,7 +1640,7 @@ def build_morning_message(balance, current_month, prev_day, prev_month, monthly_
 
     # Balance runway using last 7 days of actual daily spends
     if balance and balance > 0 and daily_readings:
-        today_date = date.today()
+        today_date = today_ist()
         week_ago = today_date - timedelta(days=7)
         _, consumption_days = _build_daily_spends(daily_readings, week_ago, today_date)
         if consumption_days:
@@ -1786,7 +1785,7 @@ def build_evening_message(balance, current_month, today, duration, last_sync=Non
     td = today
     rc = rate_card or {}
     cm_total = current_month.get("total")
-    day_of_month = date.today().day
+    day_of_month = today_ist().day
     now_ist = datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")
 
     msg = (
@@ -1834,7 +1833,7 @@ def build_evening_message(balance, current_month, today, duration, last_sync=Non
 
     # Balance runway using last 7 days of actual daily spends
     if balance and balance > 0 and daily_readings:
-        today_date = date.today()
+        today_date = today_ist()
         week_ago = today_date - timedelta(days=7)
         _, consumption_days = _build_daily_spends(daily_readings, week_ago, today_date)
         if consumption_days:
@@ -1968,8 +1967,8 @@ def build_afternoon_message(balance, current_month, today, duration, last_sync=N
     # 4. Budget pace — one line
     budget = CONFIG["MONTHLY_BUDGET"]
     cm_total = current_month.get("total")
-    day_of_month = date.today().day
-    days_in_month = calendar.monthrange(date.today().year, date.today().month)[1]
+    day_of_month = today_ist().day
+    days_in_month = calendar.monthrange(today_ist().year, today_ist().month)[1]
     if cm_total and cm_total > 0 and budget > 0:
         pct = (cm_total / budget) * 100
         day_pct = (day_of_month / days_in_month) * 100
@@ -1979,7 +1978,7 @@ def build_afternoon_message(balance, current_month, today, duration, last_sync=N
 
     # 5. Spike alert — today partial already exceeds yesterday's full total
     if daily_readings and partial:
-        yesterday = date.today() - timedelta(days=1)
+        yesterday = today_ist() - timedelta(days=1)
         _, yesterday_spends = _build_daily_spends(daily_readings, yesterday, yesterday)
         if yesterday_spends:
             yesterday_total = yesterday_spends[0]["spend"]
@@ -2043,8 +2042,11 @@ _ADVISOR_POST_RECHARGE_DAYS = 2
 
 
 def parse_last_sync(raw):
-    """Parse the portal's last_sync string (e.g. '16-04-2026 09:21:27') to
-    an IST-aware datetime. Returns None on failure.
+    """Parse the portal's last_sync string to an IST-aware datetime.
+    Returns None on failure.
+
+    The vendor has used both '05-01-2030 09:21:27' and '5/1/2030 9:21:7'
+    (day first, zero padding optional), so either separator is accepted.
 
     Kept separate from scrape_meter_data so callers can decide whether to
     save the parsed value, use it for staleness checks, or just display the
@@ -2053,9 +2055,9 @@ def parse_last_sync(raw):
     if not raw:
         return None
     try:
-        dt = datetime.strptime(raw.strip(), "%d-%m-%Y %H:%M:%S")
+        dt = datetime.strptime(raw.strip().replace("/", "-"), "%d-%m-%Y %H:%M:%S")
         return dt.replace(tzinfo=IST)
-    except (ValueError, TypeError):
+    except (AttributeError, ValueError, TypeError):
         return None
 
 
@@ -2632,7 +2634,7 @@ def main():
     # Tracks that each scheduled mode actually runs on time. If a cron tick
     # is missed (GHA outage, quota exhaustion, runner failure), Sentry alerts
     # before the user has to notice that Telegram went silent.
-    # Schedules match .github/workflows/scraper.yml (UTC).
+    # Schedules match scheduler/02_enable_jobs.sql (UTC).
     from sentry_sdk.crons import monitor as sentry_monitor
     _CRON_CONFIGS = {
         "snapshot":  {"schedule": {"type": "crontab", "value": "5,25,45 * * * *"}, "checkin_margin": 10, "max_runtime": 5},
@@ -2743,16 +2745,16 @@ def main():
         # Save historical data
         if daily_readings:
             save_daily(daily_readings)
+            # Exact per-day costs, keyed by the vendor's own dates. Never derive
+            # the date from the clock here: a late run files a day's cost under
+            # its neighbour. Replaying the window also heals earlier mistakes.
+            save_daily_costs(daily_readings)
             # Detect and save recharges
             for r in extract_recharges(daily_readings):
                 save_recharge(r["date"], r["amount"], r["balance_before"], r["balance_after"])
         if rate_card.get("eb_rate") is not None:
             save_rates(rate_card)
 
-        # Save yesterday's cost breakdown (exact values from portal)
-        if prev_day.get("eb") is not None:
-            yesterday = date.today() - timedelta(days=1)
-            save_daily_costs(yesterday, prev_day.get("eb"), prev_day.get("dg"), prev_day.get("fix_charge"))
 
         # Run the alert engine in report modes too — same data is in hand,
         # running checks here gives us extra coverage at 6:30 / 17:30 / 22:00
@@ -2846,7 +2848,7 @@ def main():
 
         # Weekly report (Monday mornings or --weekly flag)
         if send_weekly and daily_readings:
-            today_date = date.today()
+            today_date = today_ist()
             # Last week: Monday to Sunday
             last_monday = today_date - timedelta(days=today_date.weekday() + 7)
             last_sunday = last_monday + timedelta(days=6)
@@ -2875,7 +2877,7 @@ def main():
 
         # Monthly report (1st of month or --monthly flag)
         if send_monthly and daily_readings:
-            today_date = date.today()
+            today_date = today_ist()
             # Previous month
             first_of_this_month = today_date.replace(day=1)
             last_month_end = first_of_this_month - timedelta(days=1)

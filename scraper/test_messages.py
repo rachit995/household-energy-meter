@@ -14,6 +14,7 @@ load_dotenv()
 
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from clock import today_ist
 from scraper import (
     create_client, scrape_meter_data, send_telegram_message, send_telegram_photo,
     build_morning_message, build_afternoon_message, build_evening_message, build_weekly_message,
@@ -58,7 +59,7 @@ def main():
     duration = time.time() - start
     print(f"Scraped in {duration:.1f}s — balance: ₹{balance}, {len(daily_readings)} daily readings, {len(portal_recharges)} recharges\n")
 
-    today_date = date.today()
+    today_date = today_ist()
 
     # === MORNING ===
     print("--- Morning Report ---")
