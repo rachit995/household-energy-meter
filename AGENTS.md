@@ -83,7 +83,7 @@ energy-monitor/
 | High Power Draw | Power crosses 3.5 kW from below | 1 hour |
 | Sustained Load | Power ≥ 3.0 kW continuously for 2+ hours (≥ 5 of 6 samples valid) | 4 hours |
 | Night Anomaly | Power > 2.5 kW between 00:00 and 05:00 IST | 2 hours |
-| Left On | One large appliance: power ≥ 1.5 kW for about an hour | Every 2 hours while on; no reminders 00:00–06:00 IST |
+| Left On | One large appliance: power ≥ 1.5 kW for about 20 minutes | Every 2 hours while on; no reminders 00:00–06:00 IST |
 
 Cooldowns are stored in `alert_state` table so re-firing is suppressed across independent GHA runs. Power thresholds live in `scraper/appliances.py`; cooldowns and timings are constants at the top of `scraper.py`'s Phase 2 section.
 

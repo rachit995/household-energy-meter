@@ -71,7 +71,7 @@ HIGH_POWER_KW_THRESHOLD = 3.5
 # loads running together for hours" — genuinely actionable.
 SUSTAINED_LOAD_KW = 3.0
 
-# "Something big was left on" fires when power stays >= this for an hour.
+# "Something big was left on" fires when power stays >= this for 20 min.
 # One AC, geyser or room heater is enough to cross it, which the two
 # thresholds above deliberately ignore. Small loads stay well below it.
 LEFT_ON_KW = 1.5

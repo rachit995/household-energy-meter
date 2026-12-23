@@ -2042,9 +2042,9 @@ SUSTAINED_LOAD_MIN_SPAN_MINUTES = 105
 
 NIGHT_ANOMALY_COOLDOWN_HOURS = 2
 
-# One large appliance left on. The limits sit 5 min under 1h / 2h because runs
+# One large appliance left on. The limits sit 5 min under 20m / 2h because runs
 # land 20 min apart, give or take a few seconds.
-LEFT_ON_FIRST_MINUTES = 55
+LEFT_ON_FIRST_MINUTES = 15
 LEFT_ON_REMINDER_MINUTES = 115
 LEFT_ON_MAX_GAP_MINUTES = 45         # tolerate one missed sample, not two
 LEFT_ON_QUIET_HOURS = range(0, 6)    # IST hours with no reminders (first alert still sent)
@@ -2480,7 +2480,8 @@ def _hourly_cost(reading, rate_card):
 
 
 def check_left_on_alert(current, now, rate_card=None):
-    """Fire when one large appliance has been on for about an hour.
+    """Fire when one large appliance has been on for about 20 minutes,
+    i.e. on the second high reading in a row.
 
     Repeats every ~2h while it stays on, except in the quiet hours. A drop
     below the threshold ends the session, so the next one alerts afresh.
