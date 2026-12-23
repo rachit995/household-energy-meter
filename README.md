@@ -50,6 +50,7 @@ A self-hosted energy meter monitoring system that reads a prepaid electricity me
 | Heavy Power Draw | Power crosses 3.5 kW | 1 hour |
 | Sustained Load | Power ≥ 3.0 kW for 2+ hours | 4 hours |
 | Night Anomaly | Power > 2.5 kW between 00:00–05:00 IST | 2 hours |
+| Left On | One large appliance: power ≥ 1.5 kW for about an hour | Every 2 hours while on; no reminders 00:00–06:00 IST |
 
 Thresholds are derived from the household's appliance catalog (`scraper/appliances.py`) so each number has a narrative justification (e.g. "two major loads overlapping") rather than a magic constant. Update the catalog when appliances change and thresholds follow.
 

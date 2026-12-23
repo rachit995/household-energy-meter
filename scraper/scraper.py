@@ -34,6 +34,7 @@ from power_factor import compute_pf, format_block, project_annual_saving
 from appliances import (
     HIGH_POWER_KW_THRESHOLD,
     SUSTAINED_LOAD_KW,
+    LEFT_ON_KW,
     NIGHT_ANOMALY_KW,
     BASELINE_KW,
     MAJOR_LOAD_FLOOR_KW,
@@ -2008,6 +2009,13 @@ SUSTAINED_LOAD_MIN_SPAN_MINUTES = 105
 
 NIGHT_ANOMALY_COOLDOWN_HOURS = 2
 
+# One large appliance left on. The limits sit 5 min under 1h / 2h because runs
+# land 20 min apart, give or take a few seconds.
+LEFT_ON_FIRST_MINUTES = 55
+LEFT_ON_REMINDER_MINUTES = 115
+LEFT_ON_MAX_GAP_MINUTES = 45         # tolerate one missed sample, not two
+LEFT_ON_QUIET_HOURS = range(0, 6)    # IST hours with no reminders (first alert still sent)
+
 # Sanity cap — the scraped portal can glitch and return implausibly high
 # values (e.g. 9999 kW). Reject anything above this in the alert engine so
 # one bad sample doesn't fire every alert and latch sustained_load.
@@ -2214,8 +2222,8 @@ def _check_sync_stall_alerts(last_sync_dt, now, prev_reading, balance):
     logger.warning(f"sync_stuck alert #{new_fire_count} fired (stale {_humanize_duration(staleness)})")
 
 
-def _run_alert_engine(current_reading, now):
-    """Run all 3 edge-triggered alert checks on the current reading.
+def _run_alert_engine(current_reading, now, rate_card=None):
+    """Run all 4 alert checks on the current reading.
 
     Each check:
       1. Skips if active_power_kw is NULL (can't evaluate unknown power).
@@ -2238,6 +2246,7 @@ def _run_alert_engine(current_reading, now):
     check_high_power_alert(current_reading, now)
     check_sustained_load_alert(current_reading, now)
     check_night_anomaly_alert(current_reading, now)
+    check_left_on_alert(current_reading, now, rate_card)
 
 
 def check_data_staleness_alert(daily_readings, now):
@@ -2409,6 +2418,73 @@ def check_night_anomaly_alert(current, now):
     msg = f"🌙 Unusual night draw: {float(power):.1f} kW at {ts_ist:%H:%M}"
     send_telegram_message(msg)
     set_alert_state("night_anomaly", now, {"power_kw": float(power)})
+
+
+def _current_session(rows, threshold):
+    """Newest unbroken run of readings at or above threshold, oldest first.
+
+    NULL and implausible readings are skipped rather than ending the run; a
+    hole longer than LEFT_ON_MAX_GAP_MINUTES ends it.
+    """
+    session = []
+    for r in reversed(rows):
+        p = r.get("active_power_kw")
+        if p is None or p > MAX_PLAUSIBLE_POWER_KW:
+            continue
+        if p < threshold:
+            break
+        if session and session[-1]["recorded_at"] - r["recorded_at"] > timedelta(minutes=LEFT_ON_MAX_GAP_MINUTES):
+            break
+        session.append(r)
+    return session[::-1]
+
+
+def _hourly_cost(reading, rate_card):
+    """Rupees per hour at this reading's draw, or None. Billing is on kVA."""
+    rate = (rate_card or {}).get("dg_rate" if reading.get("source") == "Generator" else "eb_rate")
+    kva = reading.get("apparent_power_kva") or reading.get("active_power_kw")
+    return float(kva) * float(rate) if rate and kva else None
+
+
+def check_left_on_alert(current, now, rate_card=None):
+    """Fire when one large appliance has been on for about an hour.
+
+    Repeats every ~2h while it stays on, except in the quiet hours. A drop
+    below the threshold ends the session, so the next one alerts afresh.
+    A geyser that has finished heating and only tops up draws little power,
+    so it is not caught here.
+    """
+    power = current.get("active_power_kw")
+    if power is None or power < LEFT_ON_KW or power > MAX_PLAUSIBLE_POWER_KW:
+        return
+
+    session = _current_session(load_readings(now - timedelta(hours=24), now + timedelta(seconds=1)), LEFT_ON_KW)
+    if not session:
+        return
+    started = session[0]["recorded_at"]
+    on_for = now - started
+    if on_for < timedelta(minutes=LEFT_ON_FIRST_MINUTES):
+        return
+
+    state = get_alert_state("left_on")
+    if state and state["last_fired_at"] >= started:
+        if now.astimezone(IST).hour in LEFT_ON_QUIET_HOURS:
+            return
+        if now - state["last_fired_at"] < timedelta(minutes=LEFT_ON_REMINDER_MINUTES):
+            return
+
+    msg = (
+        f"🔌 <b>Something big has been on for {_humanize_duration(on_for)}</b>\n\n"
+        f"Using {float(power):.1f} kW now. Likely an AC, heater or geyser.\n"
+    )
+    per_hour = _hourly_cost(session[-1], rate_card)
+    if per_hour:
+        hourly = [c for c in (_hourly_cost(r, rate_card) for r in session) if c]
+        so_far = sum(hourly) / len(hourly) * on_for.total_seconds() / 3600
+        msg += f"Cost: about ₹{per_hour:.0f} an hour, ₹{so_far:.0f} so far.\n"
+    msg += "Switch it off if you don't need it."
+    if send_telegram_message(msg):
+        set_alert_state("left_on", now, {"since": started.isoformat(), "power_kw": float(power)})
 
 
 def _snapshot_recharge_detect(prev_reading, current_balance, now, max_age=timedelta(hours=6)):
@@ -2729,7 +2805,7 @@ def main():
                 "active_power_kw": current_power,
                 "balance": current_balance,
             }
-            _run_alert_engine(current_reading, now_ist)
+            _run_alert_engine(current_reading, now_ist, rate_card)
 
             duration = time.time() - start_time
             _monitor_ctx.__exit__(None, None, None)
