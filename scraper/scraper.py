@@ -376,7 +376,6 @@ def compute_monthly_stats(daily_readings, year, month):
         "bal_end": bal_end,
         "recharge_count": recharge_count,
         "recharge_total": recharge_total,
-        "dg_total_cost": sum(d["spend"] for d in daily_spends if d.get("dg_consume") and d["dg_consume"] > 0 and not d["is_recharge"]),
         "weekday_pattern": _weekday_pattern(consumption_days),
     }
 
@@ -428,10 +427,12 @@ def build_monthly_message(stats, prev_month, prev_prev_month, monthly_consumptio
     )
 
     # Enhanced DG/Outage Summary (Feature 2)
-    if stats["dg_days"] > 0 and stats.get("dg_total_cost"):
+    # Cost comes from the vendor's month block: a DG day's whole spend also
+    # holds that day's EB and fix charge.
+    if stats["dg_days"] > 0 and pm.get("dg"):
         eb_rate = rc.get("eb_rate")
         dg_rate = rc.get("dg_rate")
-        dg_cost = stats["dg_total_cost"]
+        dg_cost = pm["dg"]
         msg += f"⚡ <b>DG/Outage Summary</b>\n"
         msg += f"  Days: {stats['dg_days']} of {stats['days_count']}\n"
         msg += f"  DG cost: ₹{dg_cost:.0f}\n"
@@ -440,7 +441,8 @@ def build_monthly_message(stats, prev_month, prev_prev_month, monthly_consumptio
             dg_kvah = dg_cost / dg_rate
             eb_equiv = dg_kvah * eb_rate
             premium = dg_cost - eb_equiv
-            pct_of_total = (premium / stats["total"]) * 100 if stats["total"] > 0 else 0
+            month_total = pm.get("total") or stats["total"]
+            pct_of_total = (premium / month_total) * 100 if month_total > 0 else 0
             msg += f"  EB-equivalent: ₹{eb_equiv:.0f}\n"
             msg += f"  <b>DG premium: ₹{premium:.0f}</b> ({pct_of_total:.1f}% of total bill)\n"
         msg += "\n"
@@ -2841,7 +2843,7 @@ def main():
             "active_power_kw": current_power,
             "balance": current_balance,
         }
-        _run_alert_engine(current_reading, now_ist)
+        _run_alert_engine(current_reading, now_ist, rate_card)
 
         # Phase 2 evening cost attribution needs today's 20-min readings
         # BEFORE build_evening_message is called. Same list is reused for
